@@ -2,7 +2,7 @@
 
     uvicorn --factory trdr.api.main:create_app
 
-L'API n'a pas les clés Binance : elle lit la base, et marque les signaux et les
+L'API ne parle pas à Kraken : elle lit la base, et marque les signaux et les
 positions que le robot traitera à son prochain passage.
 """
 
@@ -48,7 +48,6 @@ class StatusOut(BaseModel):
     mode: str
     symbol: str
     timeframe: str
-    binance_env: str
     open_positions: int
     pending_signals: int
 
@@ -140,7 +139,6 @@ def create_app(settings: Settings | None = None, session_factory: sessionmaker[S
             mode=get_mode(session),
             symbol=settings.symbol,
             timeframe=settings.timeframe,
-            binance_env=settings.binance_env,
             open_positions=count_open_positions(session),
             pending_signals=len(pending),
         )

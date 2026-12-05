@@ -1,4 +1,4 @@
-"""Accès à Binance, limité aux environnements virtuels (testnet ou demo trading)."""
+"""Accès au marché : cours réels Kraken, ordres simulés."""
 
 from dataclasses import dataclass
 from typing import Protocol
@@ -22,7 +22,9 @@ class Exchange(Protocol):
 
     def fetch_price(self, symbol: str) -> float: ...
 
-    def market_buy(self, symbol: str, quote_amount: float) -> Fill: ...
+    def limit_buy(self, symbol: str, quote_amount: float, limit_price: float) -> Fill | None:
+        """Achat à `limit_price` si le cours l'atteint maintenant, sinon None."""
+        ...
 
     def market_sell(self, symbol: str, quantity: float) -> Fill: ...
 
@@ -34,58 +36,36 @@ def candles_frame(raw: list[list]) -> pd.DataFrame:
     return df
 
 
-def _fees_in(order: dict, currency: str) -> float:
-    fees = order.get("fees") or ([order["fee"]] if order.get("fee") else [])
-    return sum(float(f.get("cost") or 0) for f in fees if f.get("currency") == currency)
+class KrakenPaper:
+    """Cours réels de Kraken (API publique, sans clé) et ordres simulés au meilleur prix du carnet.
 
+    Kraken n'a pas de compte virtuel spot : aucun ordre ne part chez Kraken, le robot ne
+    connaît que le résultat simulé enregistré en base.
+    """
 
-class BinanceSandbox:
-    """Client Binance spot qui ne sait passer des ordres que sur un compte virtuel."""
+    # Nombre maximal de bougies renvoyées par Kraken, les plus récentes seulement.
+    MAX_CANDLES = 720
 
-    def __init__(self, api_key: str, api_secret: str, env: str = "testnet", market_data_source: str = "sandbox"):
+    def __init__(self, fee_pct: float, maker_fee_pct: float):
         import ccxt
 
-        self._trade = ccxt.binance(
-            {"apiKey": api_key, "secret": api_secret, "enableRateLimit": True, "options": {"defaultType": "spot"}}
-        )
-        if env == "testnet":
-            self._trade.set_sandbox_mode(True)
-        elif env == "demo":
-            self._trade.enable_demo_trading(True)
-        else:
-            raise ValueError(f"environnement Binance inconnu : {env!r}")
-
-        url = self._trade.urls["api"]["private"]
-        if "testnet" not in url and "demo" not in url:
-            raise RuntimeError(f"refus de démarrer : {url} n'est pas un environnement virtuel")
-
-        # Client sans clé : ne peut que lire les cours publics.
-        self._data = ccxt.binance({"enableRateLimit": True}) if market_data_source == "live" else self._trade
+        self._client = ccxt.kraken({"enableRateLimit": True})
+        self.fee_pct = fee_pct  # ordres au marché
+        self.maker_fee_pct = maker_fee_pct  # ordres limites qui attendent dans le carnet
 
     def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
-        return candles_frame(self._data.fetch_ohlcv(symbol, timeframe, limit=min(limit, 1000)))
+        return candles_frame(self._client.fetch_ohlcv(symbol, timeframe, limit=min(limit, self.MAX_CANDLES)))
 
     def fetch_price(self, symbol: str) -> float:
-        # Le prix suivi pour les sorties est celui du compte où la position existe.
-        return float(self._trade.fetch_ticker(symbol)["last"])
+        return float(self._client.fetch_ticker(symbol)["last"])
 
-    def market_buy(self, symbol: str, quote_amount: float) -> Fill:
-        order = self._trade.create_market_buy_order_with_cost(symbol, quote_amount)
-        filled = float(order.get("filled") or 0)
-        if filled <= 0:
-            raise RuntimeError(f"ordre d'achat non exécuté : {order.get('status')}")
-        base = symbol.split("/")[0]
-        cost = float(order["cost"])
-        # Les frais d'un achat sont prélevés sur l'actif reçu : on ne détient pas `filled`.
-        return Fill(quantity=filled - _fees_in(order, base), price=float(order.get("average") or cost / filled), cost=cost)
+    def limit_buy(self, symbol: str, quote_amount: float, limit_price: float) -> Fill | None:
+        # L'ordre attend dans le carnet : il est exécuté à son prix dès que le prix vendeur
+        # le rejoint. Les frais sont prélevés sur le montant.
+        if float(self._client.fetch_ticker(symbol)["ask"]) > limit_price:
+            return None
+        return Fill(quantity=quote_amount * (1 - self.maker_fee_pct) / limit_price, price=limit_price, cost=quote_amount)
 
     def market_sell(self, symbol: str, quantity: float) -> Fill:
-        self._trade.load_markets()
-        amount = float(self._trade.amount_to_precision(symbol, quantity))
-        order = self._trade.create_market_sell_order(symbol, amount)
-        filled = float(order.get("filled") or 0)
-        if filled <= 0:
-            raise RuntimeError(f"ordre de vente non exécuté : {order.get('status')}")
-        quote = symbol.split("/")[1]
-        cost = float(order["cost"])
-        return Fill(quantity=filled, price=float(order.get("average") or cost / filled), cost=cost - _fees_in(order, quote))
+        price = float(self._client.fetch_ticker(symbol)["bid"])
+        return Fill(quantity=quantity, price=price, cost=quantity * price * (1 - self.fee_pct))

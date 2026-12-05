@@ -1,14 +1,14 @@
 """Boucle du robot.
 
 À chaque passage : expire les signaux trop vieux, cherche un signal sur la dernière
-bougie clôturée, exécute les signaux validés, puis surveille les positions ouvertes.
-Le robot est le seul processus qui parle à Binance : l'API ne fait que marquer
-les signaux et les positions, il s'en charge au passage suivant.
+bougie clôturée, vérifie si l'ordre limite des signaux validés est atteint, puis
+surveille les positions ouvertes.
+Le robot est le seul processus qui passe les ordres (simulés) : l'API ne fait que
+marquer les signaux et les positions, il s'en charge au passage suivant.
 """
 
 import logging
 import signal as os_signal
-import sys
 import threading
 from datetime import datetime, timedelta
 
@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings, get_settings
 from .db import make_session_factory, utcnow
-from .exchange import BinanceSandbox, Exchange
+from .exchange import Exchange, KrakenPaper
 from .models import (
     Mode,
     Position,
@@ -31,7 +31,7 @@ from .models import (
     set_setting,
 )
 from .notifier import Notifier, make_notifier
-from .strategy import StrategyParams, evaluate, last_closed_candle_open, levels, timeframe_delta
+from .strategy import StrategyParams, entry_price, evaluate, last_closed_candle_open, levels, timeframe_delta
 
 log = logging.getLogger("trdr.bot")
 
@@ -71,7 +71,7 @@ class Bot:
 
     def run_forever(self, stop: threading.Event) -> None:
         self.startup_check()
-        log.info("robot démarré : %s %s, environnement %s", self.settings.symbol, self.settings.timeframe, self.settings.binance_env)
+        log.info("robot démarré : %s %s, ordres simulés sur les cours Kraken", self.settings.symbol, self.settings.timeframe)
         while not stop.is_set():
             self.tick()
             stop.wait(self.settings.tick_seconds)
@@ -81,7 +81,7 @@ class Bot:
         """Un signal resté en cours d'exécution = arrêt brutal pendant un achat."""
         with self.session_factory() as session:
             for sig in session.scalars(select(Signal).where(Signal.status == SignalStatus.EXECUTING)):
-                text = f"Signal #{sig.id} interrompu pendant l'achat : vérifier le compte Binance avant de continuer."
+                text = f"Signal #{sig.id} interrompu pendant l'achat : aucune position n'a été enregistrée."
                 log.warning(text)
                 self.notifier.send(text)
 
@@ -90,7 +90,7 @@ class Bot:
         steps = (self._expire_signals, self._evaluate, self._execute_approved, self._manage_positions)
         with self.session_factory() as session:
             for step in steps:
-                # Une étape en échec (réseau, Binance) ne doit pas bloquer les suivantes,
+                # Une étape en échec (réseau, Kraken) ne doit pas bloquer les suivantes,
                 # en particulier la surveillance des positions.
                 try:
                     step(session, now)
@@ -102,8 +102,12 @@ class Bot:
 
     def _expire_signals(self, session: Session, now: datetime) -> None:
         limit = now - timedelta(hours=self.settings.signal_ttl_hours)
-        stale = session.scalars(select(Signal).where(Signal.status == SignalStatus.PENDING, Signal.created_at < limit)).all()
+        waiting = (SignalStatus.PENDING, SignalStatus.APPROVED)
+        stale = session.scalars(select(Signal).where(Signal.status.in_(waiting), Signal.created_at < limit)).all()
         for sig in stale:
+            if sig.status == SignalStatus.APPROVED:
+                sig.note = "ordre limite non exécuté"
+                self.notifier.send(f"Signal #{sig.id} expiré : le cours n'a pas atteint l'ordre limite.")
             sig.status = SignalStatus.EXPIRED
             sig.decided_at = now
         session.commit()
@@ -149,10 +153,11 @@ class Bot:
         session.commit()
         self.notifier.send(
             f"Signal d'achat {sig.symbol} ({sig.timeframe})\n"
-            f"Prix : {sig.price:.2f}\n"
+            f"Clôture : {sig.price:.2f} | Ordre limite : {entry_price(sig.price, self.params):.2f}"
+            f" (valable {self.settings.signal_ttl_hours:g} h)\n"
             f"Stop-loss : {sig.stop_loss:.2f} | Take-profit : {sig.take_profit:.2f}\n"
             f"RSI : {sig.rsi:.1f}\n"
-            + ("Mode automatique : ordre en cours." if auto else "Mode manuel : à valider dans l'interface.")
+            + ("Mode automatique : ordre placé." if auto else "Mode manuel : à valider dans l'interface.")
         )
 
     def _execute_approved(self, session: Session, now: datetime) -> None:
@@ -168,13 +173,17 @@ class Bot:
             sig.status = SignalStatus.EXECUTING
             session.commit()
             try:
-                fill = self.exchange.market_buy(sig.symbol, self.settings.trade_size_usdt)
+                fill = self.exchange.limit_buy(sig.symbol, self.settings.trade_size_usdt, entry_price(sig.price, self.params))
             except Exception as exc:
                 log.exception("achat en échec pour le signal %s", sig.id)
                 sig.status = SignalStatus.FAILED
                 sig.note = str(exc)[:500]
                 session.commit()
                 self.notifier.send(f"Achat {sig.symbol} en échec (signal #{sig.id}).")
+                continue
+            if fill is None:  # cours au-dessus de la limite : l'ordre reste en attente
+                sig.status = SignalStatus.APPROVED
+                session.commit()
                 continue
 
             stop_loss, take_profit = levels(fill.price, self.params)
@@ -231,13 +240,7 @@ class Bot:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    if not (settings.binance_api_key and settings.binance_api_secret):
-        sys.exit("BINANCE_API_KEY et BINANCE_API_SECRET (compte virtuel) sont requis.")
-
-    exchange = BinanceSandbox(
-        settings.binance_api_key, settings.binance_api_secret, settings.binance_env, settings.market_data_source
-    )
-    bot = Bot(settings, exchange, make_notifier(settings), make_session_factory(settings.database_url))
+    bot = Bot(settings, KrakenPaper(settings.fee_pct, settings.maker_fee_pct), make_notifier(settings), make_session_factory(settings.database_url))
 
     stop = threading.Event()
     for signum in (os_signal.SIGINT, os_signal.SIGTERM):

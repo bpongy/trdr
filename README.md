@@ -1,17 +1,21 @@
 # trdr
 
-Robot de trading sur ETH/USDT, pour un compte virtuel Binance (testnet ou demo trading).
-Le code ne sait pas passer d'ordre sur un compte réel.
+Robot de trading sur ETH/USDT, en simulation sur les cours réels de Kraken.
+Kraken n'ayant pas de compte virtuel spot, les ordres sont simulés par le robot (au meilleur prix
+du carnet, frais Kraken déduits) : le code n'utilise aucune clé et ne sait pas passer d'ordre réel.
 
 ## Fonctionnement
 
-- **Stratégie** : sur des bougies de 4 h, le robot achète les replis dans une tendance haussière.
-  La tendance est donnée par les moyennes mobiles 50 et 200, l'entrée par le RSI qui repasse au-dessus de 40.
-- **Sorties** : chaque position a un stop-loss (−5 %), un take-profit (+10 %) et une durée maximale (7 jours).
+- **Stratégie** : sur des bougies de 4 h, le robot achète les cassures dans une tendance haussière :
+  clôture au-dessus de la moyenne mobile 200, au-dessus de la bande de Bollinger haute (20, 1 écart-type),
+  et RSI 14 au-dessus de 70.
+- **Achat** : ordre limite 0,5 % sous la clôture du signal, valable 12 h. S'il n'est pas atteint, le signal expire.
+- **Sorties** : chaque position a un stop-loss (−4 %), un take-profit (+30 %) et une durée maximale (7 jours).
 - **Taille** : montant fixe par trade (20 USDT) et nombre limité de positions ouvertes en même temps (1).
 - **Deux modes**, à changer depuis l'API :
-  - `manual` (par défaut) : le robot propose un signal, l'achat attend ta validation ;
-  - `auto` : le robot achète seul.
+  - `manual` (par défaut) : le robot propose un signal, l'ordre limite attend ta validation
+    (les 12 h de validité courent dès le signal) ;
+  - `auto` : le robot place l'ordre seul.
 - **Telegram** ne sert qu'aux notifications (signal, achat, vente, erreur).
 
 Toutes ces valeurs se règlent dans le `.env` (voir `.env.example`).
@@ -23,8 +27,8 @@ backend/
   trdr/
     strategy.py, indicators.py   stratégie et indicateurs
     backtest.py                  backtest sur historique
-    bot.py                       boucle du robot (seul processus qui parle à Binance)
-    exchange.py                  client Binance, verrouillé sur les comptes virtuels
+    bot.py                       boucle du robot (seul processus qui passe les ordres)
+    exchange.py                  cours Kraken (API publique) et ordres simulés
     notifier.py                  notifications Telegram
     api/                         API FastAPI et authentification
     models.py, db.py, config.py  tables, base, configuration
@@ -36,7 +40,7 @@ front/                           interface web, à venir
 
 Le robot et l'API partagent le même code Python et la même base : l'API marque les signaux validés
 et les positions à clôturer, le robot les traite à son passage suivant (toutes les 60 secondes).
-L'API ne reçoit donc jamais les clés Binance.
+L'API ne parle donc jamais à Kraken.
 
 ## Démarrage en local
 
@@ -52,7 +56,7 @@ Créer le `.env` à partir de `.env.example` (dans `backend/` en local, à la ra
 ```bash
 python -m trdr.cli init-auth                    # mot de passe + clé Google Authenticator
 uvicorn --factory trdr.api.main:create_app      # API sur http://127.0.0.1:8000, doc sur /api/docs
-python -m trdr.bot                              # robot (clés du compte virtuel requises)
+python -m trdr.bot                              # robot
 ```
 
 En local, la base est un fichier SQLite (`trdr.db`).
@@ -60,12 +64,18 @@ En local, la base est un fichier SQLite (`trdr.db`).
 ## Backtest
 
 ```bash
-python -m trdr.backtest --days 365          # télécharge l'historique public Binance
-python -m trdr.backtest --csv bougies.csv   # ou un fichier time,open,high,low,close,volume
+python -m trdr.backtest --days 365                     # télécharge l'historique public Bybit
+python -m trdr.backtest --days 1500 --source binance   # ou d'une autre plateforme (nom ccxt)
+python -m trdr.backtest --csv bougies.csv              # ou un fichier time,open,high,low,close,volume
 ```
 
-Le backtest utilise les paramètres du `.env`, compte 0,1 % de frais par ordre et achète à l'ouverture
-de la bougie qui suit le signal.
+Le backtest utilise les paramètres du `.env`. L'ordre limite est exécuté si le plus bas d'une bougie l'atteint
+avant l'expiration du signal ; les frais sont de 0,25 % à l'achat (`MAKER_FEE_PCT`) et 0,4 % à la vente (`FEE_PCT`).
+
+Résultats sur ETH/USDT (historique Binance, frais Kraken) : environ un trade toutes les 3 semaines,
++167 % sur 2021-2023 et +102 % sur 2024-2026 (rendement cumulé en réinvestissant tout le capital à chaque trade),
+4 trades sur 10 gagnants, perte maximale de 40 %. Les réglages ont été choisis sur ces mêmes données :
+il faut s'attendre à moins bien en conditions réelles.
 
 ## API
 
@@ -85,6 +95,8 @@ ensuite dans l'en-tête `Authorization: Bearer <jeton>`.
 
 ## Déploiement (Docker)
 
+Serveur : `vps732052.ovh.net` (API sur https://vps732052.ovh.net/api/).
+
 ```bash
 cp .env.example .env    # compléter, y compris POSTGRES_PASSWORD
 docker compose run --rm api python -m trdr.cli init-auth    # puis coller les trois lignes dans .env
@@ -99,14 +111,16 @@ voir `deploy/nginx/trdr.conf.example`.
 - Connexion par mot de passe et code Google Authenticator ; un code ne sert qu'une fois,
   et cinq échecs bloquent la connexion pendant 15 minutes.
 - Sans les trois variables d'authentification, l'API refuse toutes les connexions.
-- Créer les clés Binance sur le compte virtuel uniquement ; elles restent dans le `.env`, jamais dans le dépôt.
 
 ## Limites connues
 
-- Le stop-loss et le take-profit sont surveillés par le robot (toutes les 60 secondes), pas déposés chez
-  Binance : si le robot est arrêté, les positions ne sont plus protégées. Un ordre OCO réglerait ce point.
+- Le stop-loss et le take-profit sont surveillés par le robot (toutes les 60 secondes) : si le robot est
+  arrêté, les sorties ne sont plus déclenchées.
 - Si le robot est coupé pendant un achat, le signal reste à l'état `executing` et une alerte est envoyée
-  au redémarrage : il faut alors vérifier le compte à la main.
+  au redémarrage.
 - Les tables sont créées au démarrage, sans outil de migration (Alembic à prévoir avant de faire évoluer le schéma).
-- L'historique du testnet peut être trop court ou peu réaliste pour une moyenne à 200 bougies ;
-  `MARKET_DATA_SOURCE=live` fait alors calculer les signaux sur les cours réels.
+- Kraken ne fournit que ses 720 dernières bougies : le backtest prend son historique chez Bybit (ETH/USDT
+  depuis mi-2021, écart moyen de 0,04 % avec Kraken). Les mèches peuvent différer un peu plus entre plateformes
+  et déclencher ponctuellement un stop-loss d'un côté et pas de l'autre.
+- La simulation ne tient pas compte du solde ni de la profondeur du carnet : à 20 USDT par ordre, l'écart
+  avec un ordre réel est négligeable.

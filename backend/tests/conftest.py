@@ -14,7 +14,7 @@ LAST_CLOSED = datetime(2026, 1, 10, 8, 0, tzinfo=timezone.utc)
 class FakeExchange:
     def __init__(self):
         self.candles = make_candles(end=LAST_CLOSED)
-        self.price = 100.0
+        self.price = 99.0  # sous l'ordre limite des signaux de test (clôture 100, limite 99,5)
         self.buys: list[float] = []
         self.sells: list[float] = []
         self.candle_calls = 0
@@ -29,11 +29,13 @@ class FakeExchange:
     def fetch_price(self, symbol):
         return self.price
 
-    def market_buy(self, symbol, quote_amount):
+    def limit_buy(self, symbol, quote_amount, limit_price):
         if self.fail_buy:
             raise RuntimeError("solde insuffisant")
+        if self.price > limit_price:
+            return None
         self.buys.append(quote_amount)
-        return Fill(quantity=quote_amount / self.price, price=self.price, cost=quote_amount)
+        return Fill(quantity=quote_amount / limit_price, price=limit_price, cost=quote_amount)
 
     def market_sell(self, symbol, quantity):
         if self.fail_sell:

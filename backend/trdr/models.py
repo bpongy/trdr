@@ -10,7 +10,7 @@ from .db import Base, UTCDateTime, utcnow
 
 class SignalStatus:
     PENDING = "pending"  # en attente de validation (mode manuel)
-    APPROVED = "approved"  # validé, le robot passera l'ordre
+    APPROVED = "approved"  # validé, ordre limite en attente d'exécution
     EXECUTING = "executing"  # ordre en cours d'envoi
     EXECUTED = "executed"
     REJECTED = "rejected"

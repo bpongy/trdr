@@ -130,7 +130,7 @@ def test_approve_and_reject(client, headers, session_factory):
 
 
 def test_expired_signal_cannot_be_approved(client, headers, session_factory):
-    old = add_signal(session_factory, created_at=utcnow() - timedelta(hours=9))
+    old = add_signal(session_factory, created_at=utcnow() - timedelta(hours=13))
     assert client.post(f"/api/signals/{old}/approve", headers=headers).status_code == 409
     assert client.get("/api/signals", headers=headers).json()[0]["status"] == SignalStatus.EXPIRED
 

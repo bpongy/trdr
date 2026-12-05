@@ -71,14 +71,31 @@ def test_manual_mode_waits_for_validation(bot, exchange, notifier, session_facto
     assert exchange.buys == []
 
     approve(session_factory)
-    exchange.price = 102.0
     bot.tick(NOW + timedelta(minutes=2))
     assert exchange.buys == [20.0]
     position = one(session_factory, Position)
     assert one(session_factory, Signal).status == SignalStatus.EXECUTED
-    assert position.entry_price == 102.0
-    assert position.stop_loss == pytest.approx(102.0 * 0.95)  # niveaux calculés sur le prix d'exécution
-    assert position.take_profit == pytest.approx(102.0 * 1.10)
+    assert position.entry_price == pytest.approx(99.5)  # ordre limite 0,5 % sous la clôture de 100
+    assert position.stop_loss == pytest.approx(99.5 * 0.96)  # niveaux calculés sur le prix d'exécution
+    assert position.take_profit == pytest.approx(99.5 * 1.30)
+
+
+def test_limit_order_waits_then_expires(bot, exchange, notifier, session_factory, buy_signal, monkeypatch):
+    set_mode(session_factory, Mode.AUTO)
+    exchange.price = 101.0  # au-dessus de la limite de 99,5
+    bot.tick(NOW)
+    bot.tick(NOW + timedelta(minutes=1))
+    assert exchange.buys == []
+    assert one(session_factory, Signal).status == SignalStatus.APPROVED
+
+    monkeypatch.setattr(bot_module, "evaluate", lambda df, params: None)
+    exchange.candles = make_candles(end=LAST_CLOSED + TF * 3)
+    bot.tick(NOW + timedelta(hours=12, minutes=1))
+    sig = one(session_factory, Signal)
+    assert sig.status == SignalStatus.EXPIRED
+    assert sig.note == "ordre limite non exécuté"
+    assert "expiré" in notifier.messages[-1]
+    assert exchange.buys == []
 
 
 def test_auto_mode_buys_in_same_tick(bot, exchange, session_factory, buy_signal):
@@ -105,8 +122,8 @@ def test_waits_for_candle_to_be_published(bot, exchange, session_factory, buy_si
 @pytest.mark.parametrize(
     ("price", "elapsed", "reason"),
     [
-        (94.0, timedelta(hours=1), "stop_loss"),
-        (111.0, timedelta(hours=1), "take_profit"),
+        (95.0, timedelta(hours=1), "stop_loss"),
+        (130.0, timedelta(hours=1), "take_profit"),
         (100.0, timedelta(days=7, minutes=1), "time_stop"),
     ],
 )
@@ -119,13 +136,14 @@ def test_exits(bot, exchange, notifier, session_factory, buy_signal, monkeypatch
     bot.tick(NOW + timedelta(minutes=1))
     assert exchange.sells == []
 
+    quantity = 20.0 / 99.5
     exchange.price = price
     bot.tick(NOW + elapsed)
     position = one(session_factory, Position)
     assert position.status == PositionStatus.CLOSED
     assert position.exit_reason == reason
-    assert position.pnl == pytest.approx(0.2 * price - 20.0)
-    assert exchange.sells == [pytest.approx(0.2)]
+    assert position.pnl == pytest.approx(quantity * price - 20.0)
+    assert exchange.sells == [pytest.approx(quantity)]
     assert "clôturée" in notifier.messages[-1]
 
 
@@ -153,7 +171,7 @@ def test_pending_signal_expires(bot, exchange, session_factory, buy_signal, monk
     bot.tick(NOW)
     monkeypatch.setattr(bot_module, "evaluate", lambda df, params: None)
     exchange.candles = make_candles(end=LAST_CLOSED + TF * 3)
-    bot.tick(NOW + timedelta(hours=8, minutes=1))
+    bot.tick(NOW + timedelta(hours=12, minutes=1))
     assert one(session_factory, Signal).status == SignalStatus.EXPIRED
     assert exchange.buys == []
 

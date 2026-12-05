@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "trdr"
 version = "0.1.0"
-description = "Robot de trading ETH sur compte virtuel Binance (testnet / demo)"
+description = "Robot de trading ETH en simulation, sur les cours Kraken"
 requires-python = ">=3.12"
 dependencies = [
     "ccxt>=4.5",

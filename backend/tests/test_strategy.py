@@ -27,22 +27,24 @@ def candles(closes: list[float]) -> pd.DataFrame:
     )
 
 
-def uptrend_with_dip(after_dip: float) -> tuple[list[float], int]:
-    """Longue hausse, repli de 6 bougies, puis variation de `after_dip` par bougie."""
-    closes = [100.0]
-    for i in range(1, 300):
-        closes.append(closes[-1] + (0.9 if i % 2 else -0.2))
-    for _ in range(6):
-        closes.append(closes[-1] * 0.985)
-    dip_end = len(closes) - 1
-    for _ in range(30):
-        closes.append(closes[-1] * (1 + after_dip))
-    return closes, dip_end
+def range_then_breakout() -> tuple[list[float], int]:
+    """Lente montée en zigzag au-dessus de la moyenne 200, puis deux bougies de +1,5 %.
+    Renvoie les clôtures et l'indice de la bougie de signal (la seconde hausse)."""
+    closes = [100 + 0.02 * i + (0.2 if i % 2 else -0.2) for i in range(300)]
+    for _ in range(2):
+        closes.append(closes[-1] * 1.015)
+    return closes, len(closes) - 1
 
 
 def entries(df: pd.DataFrame) -> list[int]:
     ind = add_indicators(df, PARAMS)
-    return [i for i in range(1, len(ind)) if is_entry(ind.iloc[i - 1], ind.iloc[i], PARAMS)]
+    return [i for i in range(len(ind)) if is_entry(ind.iloc[i], PARAMS)]
+
+
+def after_signal(path: list[float]) -> tuple[pd.DataFrame, float]:
+    """Bougies jusqu'au signal, puis `path`. Renvoie aussi le prix de l'ordre limite."""
+    closes, index = range_then_breakout()
+    return candles(closes + path), closes[index] * (1 - PARAMS.entry_offset_pct)
 
 
 def test_sma():
@@ -64,57 +66,60 @@ def test_timeframe_helpers():
     assert last_closed_candle_open(now, TF) == datetime(2026, 1, 10, 8, 0, tzinfo=timezone.utc)
 
 
-def test_entry_after_dip_in_uptrend():
-    closes, dip_end = uptrend_with_dip(after_dip=0.01)
-    found = entries(candles(closes))
-    assert len(found) == 1
-    assert dip_end < found[0] <= dip_end + 5
+def test_entry_on_breakout_above_trend():
+    closes, index = range_then_breakout()
+    assert entries(candles(closes)) == [index]
 
 
-def test_no_entry_without_dip_or_in_downtrend():
-    assert entries(candles([100 + i * 0.5 for i in range(400)])) == []
+def test_no_entry_in_flat_or_falling_market():
+    assert entries(candles([100 + (0.2 if i % 2 else -0.2) for i in range(400)])) == []
     assert entries(candles([400 - i * 0.5 for i in range(400)])) == []
 
 
-def test_evaluate_returns_levels_on_last_candle():
-    closes, _ = uptrend_with_dip(after_dip=0.01)
+def test_evaluate_returns_levels_from_limit_price():
+    closes, index = range_then_breakout()
     df = candles(closes)
-    index = entries(df)[0]
-
     assert evaluate(df.iloc[:index], PARAMS) is None
-    proposal = evaluate(df.iloc[: index + 1], PARAMS)
+    proposal = evaluate(df, PARAMS)
+    limit = closes[index] * 0.995
     assert proposal.candle_time == df["time"].iloc[index].to_pydatetime()
     assert proposal.price == closes[index]
-    assert proposal.stop_loss == pytest.approx(closes[index] * 0.95)
-    assert proposal.take_profit == pytest.approx(closes[index] * 1.10)
+    assert proposal.stop_loss == pytest.approx(limit * 0.96)
+    assert proposal.take_profit == pytest.approx(limit * 1.30)
 
 
-def test_backtest_take_profit():
-    closes, _ = uptrend_with_dip(after_dip=0.01)
-    df = candles(closes)
-    index = entries(df)[0]
+def backtest(df):
+    return run_backtest(df, PARAMS, tf=TF, max_hold=timedelta(days=7), order_ttl=timedelta(hours=12))
 
-    trades = run_backtest(df, PARAMS, tf=TF, max_hold=timedelta(days=7), fee_pct=0.001)
-    assert len(trades) == 1
-    trade = trades[0]
-    assert trade.entry_time == df["time"].iloc[index + 1]  # achat à l'ouverture de la bougie suivante
-    assert trade.entry_price == df["open"].iloc[index + 1]
+
+def test_backtest_limit_fill_and_take_profit():
+    closes, index = range_then_breakout()
+    df, limit = after_signal([closes[index] * 0.99] + [closes[index] * 0.99 * 1.02**k for k in range(1, 20)])
+    trade = backtest(df)[0]
+    assert trade.entry_time == df["time"].iloc[index + 1]  # la bougie suivante descend sous la limite
+    assert trade.entry_price == pytest.approx(limit)
     assert trade.reason == "take_profit"
-    assert trade.exit_price == pytest.approx(trade.entry_price * 1.10)
-    assert trade.return_pct == pytest.approx(1.10 * 0.999 / 1.001 - 1)
+    assert trade.exit_price == pytest.approx(limit * 1.30)
+    assert trade.return_pct == pytest.approx(1.30 * 0.996 / 1.0025 - 1)  # frais : 0,25 % à l'achat, 0,4 % à la vente
+
+
+def test_backtest_no_fill_when_price_keeps_rising():
+    closes, index = range_then_breakout()
+    df, _ = after_signal([closes[index] * 1.003**k for k in range(1, 10)])
+    assert backtest(df) == []
 
 
 def test_backtest_stop_loss_and_time_stop():
-    closes, _ = uptrend_with_dip(after_dip=0.01)
-    index = entries(candles(closes))[0]
+    closes, index = range_then_breakout()
+    dip = closes[index] * 0.99
 
-    crash = closes[: index + 2] + [closes[index + 1] * 0.98**k for k in range(1, 10)]
-    trade = run_backtest(candles(crash), PARAMS, tf=TF, max_hold=timedelta(days=7))[0]
+    df, limit = after_signal([dip * 0.98**k for k in range(10)])
+    trade = backtest(df)[0]
     assert trade.reason == "stop_loss"
-    assert trade.exit_price == pytest.approx(trade.entry_price * 0.95)
+    assert trade.exit_price == pytest.approx(limit * 0.96)
 
-    flat = closes[: index + 2] + [closes[index + 1]] * 60
-    trade = run_backtest(candles(flat), PARAMS, tf=TF, max_hold=timedelta(days=7))[0]
+    df, _ = after_signal([dip] * 60)
+    trade = backtest(df)[0]
     assert trade.reason == "time_stop"
     assert trade.exit_time - trade.entry_time == timedelta(days=7)
 
