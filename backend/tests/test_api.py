@@ -110,23 +110,41 @@ def test_without_auth_config_everything_is_closed(settings, session_factory):
     assert client.get("/api/status").status_code == 401
 
 
+def modes(client, headers):
+    return {a["account"]: a["mode"] for a in client.get("/api/status", headers=headers).json()["accounts"]}
+
+
 def test_status_and_mode(client, headers):
-    assert client.get("/api/status", headers=headers).json()["mode"] == "manual"
-    assert client.put("/api/settings/mode", json={"mode": "auto"}, headers=headers).status_code == 200
-    assert client.get("/api/status", headers=headers).json()["mode"] == "auto"
-    assert client.put("/api/settings/mode", json={"mode": "live"}, headers=headers).status_code == 422
+    status = client.get("/api/status", headers=headers).json()
+    assert [(a["account"], a["enabled"], a["mode"]) for a in status["accounts"]] == [("test", True, "manual"), ("real", False, "manual")]
+    assert client.put("/api/settings/mode", json={"account": "test", "mode": "auto"}, headers=headers).status_code == 200
+    assert modes(client, headers) == {"test": "auto", "real": "manual"}
+    assert client.put("/api/settings/mode", json={"account": "test", "mode": "live"}, headers=headers).status_code == 422
+    assert client.put("/api/settings/mode", json={"account": "real", "mode": "auto"}, headers=headers).status_code == 409
+
+
+def test_real_account_when_configured(auth_settings, session_factory):
+    settings = auth_settings.model_copy(update={"real_enabled": True, "kraken_api_key": "k", "kraken_api_secret": "s"})
+    client = TestClient(create_app(settings, session_factory))
+    headers = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'password': PASSWORD, 'code': pyotp.TOTP(TOTP_SECRET).now()}).json()['access_token']}"}
+    assert client.put("/api/settings/mode", json={"account": "real", "mode": "auto"}, headers=headers).status_code == 200
+    assert modes(client, headers) == {"test": "manual", "real": "auto"}
 
 
 def test_approve_and_reject(client, headers, session_factory):
     first = add_signal(session_factory, created_at=utcnow())
     second = add_signal(session_factory, created_at=utcnow(), candle_time=NOW + timedelta(hours=4))
 
-    assert client.get("/api/status", headers=headers).json()["pending_signals"] == 2
+    assert client.get("/api/status", headers=headers).json()["accounts"][0]["pending_signals"] == 2
     assert client.post(f"/api/signals/{first}/approve", headers=headers).json()["status"] == SignalStatus.APPROVED
     assert client.post(f"/api/signals/{first}/approve", headers=headers).status_code == 409
     assert client.post(f"/api/signals/{second}/reject", headers=headers).json()["status"] == SignalStatus.REJECTED
     assert client.post("/api/signals/999/approve", headers=headers).status_code == 404
     assert [s["id"] for s in client.get("/api/signals", headers=headers).json()] == [second, first]
+
+    real = add_signal(session_factory, created_at=utcnow(), account="real")
+    assert [s["id"] for s in client.get("/api/signals?account=real", headers=headers).json()] == [real]
+    assert client.get("/api/status", headers=headers).json()["accounts"][1]["pending_signals"] == 1
 
 
 def test_expired_signal_cannot_be_approved(client, headers, session_factory):

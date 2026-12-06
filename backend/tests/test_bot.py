@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from trdr import bot as bot_module
 from trdr.bot import LAST_CANDLE_KEY, Bot
-from trdr.models import Mode, Position, PositionStatus, Signal, SignalStatus, get_setting, set_setting
+from trdr.models import Account, Mode, Position, PositionStatus, Signal, SignalStatus, get_setting, mode_key, set_setting
 from trdr.strategy import Proposal
 
 from .conftest import LAST_CLOSED, NOW, FakeExchange, RecordingNotifier, make_candles
@@ -25,7 +25,7 @@ def notifier():
 
 @pytest.fixture
 def bot(settings, exchange, notifier, session_factory):
-    return Bot(settings, exchange, notifier, session_factory)
+    return Bot(settings, {Account.TEST: exchange}, notifier, session_factory)
 
 
 @pytest.fixture
@@ -46,9 +46,9 @@ def one(session_factory, model):
         return session.scalars(select(model)).one()
 
 
-def set_mode(session_factory, mode):
+def set_mode(session_factory, mode, account=Account.TEST):
     with session_factory() as session:
-        set_setting(session, "mode", mode)
+        set_setting(session, mode_key(account), mode)
         session.commit()
 
 
@@ -218,3 +218,35 @@ def test_startup_reports_interrupted_buy(bot, notifier, session_factory, buy_sig
         session.commit()
     bot.startup_check()
     assert "interrompu" in notifier.messages[-1]
+
+
+def test_each_account_gets_its_own_signal(settings, exchange, notifier, session_factory, buy_signal):
+    real = FakeExchange()
+    bot = Bot(settings, {Account.TEST: exchange, Account.REAL: real}, notifier, session_factory)
+    set_mode(session_factory, Mode.AUTO, Account.REAL)
+    bot.tick(NOW)
+    with session_factory() as session:
+        signals = {s.account: s.status for s in session.scalars(select(Signal))}
+        positions = [p.account for p in session.scalars(select(Position))]
+    assert signals == {Account.TEST: SignalStatus.PENDING, Account.REAL: SignalStatus.EXECUTED}
+    assert positions == [Account.REAL]
+    assert exchange.buys == [] and real.buys == [20.0]
+    assert exchange.candle_calls == 1  # bougies chargées une fois pour les deux comptes
+    assert notifier.messages[0].startswith("[Test]") and notifier.messages[1].startswith("[Réel]")
+
+
+def test_disabled_account_cannot_trade(bot, exchange, notifier, session_factory, buy_signal):
+    """Compte réel désactivé après coup : son signal échoue, sa position ne peut pas être vendue."""
+    with session_factory() as session:
+        session.add(Signal(account=Account.REAL, status=SignalStatus.APPROVED, created_at=NOW, symbol="ETH/USDT", timeframe="4h",
+                           candle_time=LAST_CLOSED, price=100.0, stop_loss=95.0, take_profit=110.0, rsi=41.0, sma_fast=105.0, sma_slow=98.0))
+        session.add(Position(account=Account.REAL, symbol="ETH/USDT", opened_at=NOW, entry_price=100.0, quantity=0.2, cost=20.0,
+                             stop_loss=95.0, take_profit=110.0, close_requested=True))
+        session.commit()
+    bot.tick(NOW)
+    with session_factory() as session:
+        sig = session.scalars(select(Signal).where(Signal.account == Account.REAL)).one()
+        assert (sig.status, sig.note) == (SignalStatus.FAILED, "compte désactivé")
+        assert session.scalars(select(Position)).one().status == PositionStatus.OPEN
+    assert exchange.buys == [] and exchange.sells == []
+    assert "[Réel] Vente ETH/USDT en échec" in notifier.messages[-1]

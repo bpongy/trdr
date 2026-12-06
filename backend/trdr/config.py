@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     fee_pct: float = 0.004
     maker_fee_pct: float = 0.0025
 
+    # Compte réel : vrais ordres Kraken. Le compte test (simulation) est toujours actif.
+    # Clé API Kraken limitée à « Query Funds » et « Create & Modify Orders » (jamais de retrait).
+    real_enabled: bool = False
+    kraken_api_key: str = ""
+    kraken_api_secret: str = ""
+
     # Notifications Telegram (sans jeton : simple écriture dans les logs)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
@@ -68,6 +74,8 @@ class Settings(BaseSettings):
                 raise ValueError(f"{name.upper()} doit être compris entre 0 et 0.1 (0.004 = 0,4 %)")
         if self.trade_size_usdt <= 0 or self.max_open_positions < 1:
             raise ValueError("TRADE_SIZE_USDT et MAX_OPEN_POSITIONS doivent être positifs")
+        if self.real_enabled and not (self.kraken_api_key and self.kraken_api_secret):
+            raise ValueError("REAL_ENABLED demande KRAKEN_API_KEY et KRAKEN_API_SECRET")
         return self
 
     @property

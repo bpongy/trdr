@@ -44,5 +44,12 @@ services:
       api:
         condition: service_healthy
 
+  front:
+    build: ./front
+    restart: unless-stopped
+    ports:
+      # Comme l'API : exposé au Nginx du serveur uniquement.
+      - "127.0.0.1:8080:80"
+
 volumes:
   db-data:

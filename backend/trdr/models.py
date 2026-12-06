@@ -1,4 +1,4 @@
-"""Tables : signaux, positions et réglages."""
+"""Tables : signaux, positions et réglages. Chaque signal et chaque position appartient à un compte."""
 
 from datetime import datetime
 
@@ -6,6 +6,14 @@ from sqlalchemy import ForeignKey, String, UniqueConstraint, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .db import Base, UTCDateTime, utcnow
+
+
+class Account:
+    TEST = "test"  # ordres simulés sur les cours Kraken
+    REAL = "real"  # vrais ordres Kraken, avec clés API
+
+    ALL = (TEST, REAL)
+    LABELS = {TEST: "Test", REAL: "Réel"}
 
 
 class SignalStatus:
@@ -32,9 +40,10 @@ class Mode:
 
 class Signal(Base):
     __tablename__ = "signals"
-    __table_args__ = (UniqueConstraint("symbol", "timeframe", "candle_time"),)
+    __table_args__ = (UniqueConstraint("account", "symbol", "timeframe", "candle_time", name="uq_signals_account_candle"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account: Mapped[str] = mapped_column(String(8), default=Account.TEST, index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     symbol: Mapped[str] = mapped_column(String(20))
     timeframe: Mapped[str] = mapped_column(String(8))
@@ -54,6 +63,7 @@ class Position(Base):
     __tablename__ = "positions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account: Mapped[str] = mapped_column(String(8), default=Account.TEST, index=True)
     signal_id: Mapped[int | None] = mapped_column(ForeignKey("signals.id"), default=None)
     symbol: Mapped[str] = mapped_column(String(20))
     opened_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
@@ -90,14 +100,20 @@ def set_setting(session: Session, key: str, value: str) -> None:
         session.add(Setting(key=key, value=value))
 
 
-def get_mode(session: Session) -> str:
+def mode_key(account: str) -> str:
+    return f"mode:{account}"
+
+
+def get_mode(session: Session, account: str) -> str:
     """Mode manuel par défaut : rien n'est acheté sans validation."""
-    return get_setting(session, "mode", Mode.MANUAL)
+    return get_setting(session, mode_key(account), Mode.MANUAL)
 
 
-def count_open_positions(session: Session) -> int:
-    return len(session.scalars(select(Position.id).where(Position.status == PositionStatus.OPEN)).all())
+def count_open_positions(session: Session, account: str) -> int:
+    query = select(Position.id).where(Position.status == PositionStatus.OPEN, Position.account == account)
+    return len(session.scalars(query).all())
 
 
-def count_active_signals(session: Session) -> int:
-    return len(session.scalars(select(Signal.id).where(Signal.status.in_(SignalStatus.ACTIVE))).all())
+def count_active_signals(session: Session, account: str) -> int:
+    query = select(Signal.id).where(Signal.status.in_(SignalStatus.ACTIVE), Signal.account == account)
+    return len(session.scalars(query).all())

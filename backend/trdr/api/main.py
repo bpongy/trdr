@@ -19,12 +19,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..config import Settings, get_settings
 from ..db import make_session_factory, utcnow
 from ..models import (
+    Account,
     Position,
     PositionStatus,
     Signal,
     SignalStatus,
     count_open_positions,
     get_mode,
+    mode_key,
     set_setting,
 )
 from .auth import AuthError, AuthService
@@ -40,22 +42,37 @@ class TokenOut(BaseModel):
     token_type: str = "bearer"
 
 
+AccountName = Literal["test", "real"]
+
+
 class ModeIn(BaseModel):
+    account: AccountName
     mode: Literal["manual", "auto"]
 
 
-class StatusOut(BaseModel):
+class AccountOut(BaseModel):
+    account: AccountName
+    label: str
+    enabled: bool  # le compte réel n'existe que si REAL_ENABLED et les clés Kraken sont renseignés
     mode: str
-    symbol: str
-    timeframe: str
     open_positions: int
     pending_signals: int
+
+
+class StatusOut(BaseModel):
+    symbol: str
+    timeframe: str
+    # Réglages dont le front a besoin pour afficher l'ordre limite et l'échéance d'un signal
+    signal_ttl_hours: float
+    entry_offset_pct: float
+    accounts: list[AccountOut]
 
 
 class SignalOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    account: str
     created_at: datetime
     symbol: str
     timeframe: str
@@ -75,6 +92,7 @@ class PositionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    account: str
     signal_id: int | None
     symbol: str
     opened_at: datetime
@@ -132,26 +150,44 @@ def create_app(settings: Settings | None = None, session_factory: sessionmaker[S
         except AuthError as exc:
             raise HTTPException(exc.status_code, exc.detail) from None
 
+    def account_enabled(account: str) -> bool:
+        return account == Account.TEST or settings.real_enabled
+
     @app.get("/api/status", response_model=StatusOut, dependencies=protected)
     def status(session: Session = Depends(get_session)) -> StatusOut:
-        pending = session.scalars(select(Signal.id).where(Signal.status == SignalStatus.PENDING)).all()
+        accounts = []
+        for account in Account.ALL:
+            pending = select(Signal.id).where(Signal.status == SignalStatus.PENDING, Signal.account == account)
+            accounts.append(
+                AccountOut(
+                    account=account,
+                    label=Account.LABELS[account],
+                    enabled=account_enabled(account),
+                    mode=get_mode(session, account),
+                    open_positions=count_open_positions(session, account),
+                    pending_signals=len(session.scalars(pending).all()),
+                )
+            )
         return StatusOut(
-            mode=get_mode(session),
             symbol=settings.symbol,
             timeframe=settings.timeframe,
-            open_positions=count_open_positions(session),
-            pending_signals=len(pending),
+            signal_ttl_hours=settings.signal_ttl_hours,
+            entry_offset_pct=settings.entry_offset_pct,
+            accounts=accounts,
         )
 
     @app.put("/api/settings/mode", response_model=ModeIn, dependencies=protected)
     def set_mode(body: ModeIn, session: Session = Depends(get_session)) -> ModeIn:
-        set_setting(session, "mode", body.mode)
+        if not account_enabled(body.account):
+            raise HTTPException(409, "Compte réel non configuré")
+        set_setting(session, mode_key(body.account), body.mode)
         session.commit()
         return body
 
     @app.get("/api/signals", response_model=list[SignalOut], dependencies=protected)
-    def list_signals(limit: int = 50, session: Session = Depends(get_session)):
-        return session.scalars(select(Signal).order_by(Signal.id.desc()).limit(min(limit, 200))).all()
+    def list_signals(account: AccountName = "test", limit: int = 50, session: Session = Depends(get_session)):
+        query = select(Signal).where(Signal.account == account).order_by(Signal.id.desc()).limit(min(limit, 200))
+        return session.scalars(query).all()
 
     def decide(session: Session, signal_id: int, status: str) -> Signal:
         sig = session.get(Signal, signal_id)
@@ -179,8 +215,13 @@ def create_app(settings: Settings | None = None, session_factory: sessionmaker[S
         return decide(session, signal_id, SignalStatus.REJECTED)
 
     @app.get("/api/positions", response_model=list[PositionOut], dependencies=protected)
-    def list_positions(status: Literal["open", "closed"] | None = None, limit: int = 50, session: Session = Depends(get_session)):
-        query = select(Position).order_by(Position.id.desc()).limit(min(limit, 200))
+    def list_positions(
+        account: AccountName = "test",
+        status: Literal["open", "closed"] | None = None,
+        limit: int = 50,
+        session: Session = Depends(get_session),
+    ):
+        query = select(Position).where(Position.account == account).order_by(Position.id.desc()).limit(min(limit, 200))
         if status:
             query = query.where(Position.status == status)
         return session.scalars(query).all()

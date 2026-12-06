@@ -3,8 +3,10 @@
 À chaque passage : expire les signaux trop vieux, cherche un signal sur la dernière
 bougie clôturée, vérifie si l'ordre limite des signaux validés est atteint, puis
 surveille les positions ouvertes.
-Le robot est le seul processus qui passe les ordres (simulés) : l'API ne fait que
-marquer les signaux et les positions, il s'en charge au passage suivant.
+La stratégie est évaluée une fois ; chaque compte actif (test, et réel s'il est
+configuré) reçoit son propre signal, a son propre mode et passe ses ordres sur son
+propre exchange. Le robot est le seul processus qui passe les ordres : l'API ne fait
+que marquer les signaux et les positions, il s'en charge au passage suivant.
 """
 
 import logging
@@ -17,8 +19,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings, get_settings
 from .db import make_session_factory, utcnow
-from .exchange import Exchange, KrakenPaper
+from .exchange import Exchange, KrakenLive, KrakenPaper
 from .models import (
+    Account,
     Mode,
     Position,
     PositionStatus,
@@ -31,7 +34,7 @@ from .models import (
     set_setting,
 )
 from .notifier import Notifier, make_notifier
-from .strategy import StrategyParams, entry_price, evaluate, last_closed_candle_open, levels, timeframe_delta
+from .strategy import Proposal, StrategyParams, entry_price, evaluate, last_closed_candle_open, levels, timeframe_delta
 
 log = logging.getLogger("trdr.bot")
 
@@ -58,9 +61,10 @@ def exit_reason(position: Position, price: float, now: datetime, max_hold: timed
 
 
 class Bot:
-    def __init__(self, settings: Settings, exchange: Exchange, notifier: Notifier, session_factory: sessionmaker[Session]):
+    def __init__(self, settings: Settings, exchanges: dict[str, Exchange], notifier: Notifier, session_factory: sessionmaker[Session]):
         self.settings = settings
-        self.exchange = exchange
+        self.exchanges = exchanges  # par compte ; le compte test est toujours présent
+        self.market = exchanges[Account.TEST]  # cours et bougies, communs aux comptes
         self.notifier = notifier
         self.session_factory = session_factory
         self.params = StrategyParams.from_settings(settings)
@@ -69,9 +73,12 @@ class Bot:
 
     # --- boucle -----------------------------------------------------------------
 
+    def notify(self, account: str, text: str) -> None:
+        self.notifier.send(f"[{Account.LABELS[account]}] {text}")
+
     def run_forever(self, stop: threading.Event) -> None:
         self.startup_check()
-        log.info("robot démarré : %s %s, ordres simulés sur les cours Kraken", self.settings.symbol, self.settings.timeframe)
+        log.info("robot démarré : %s %s, comptes %s", self.settings.symbol, self.settings.timeframe, ", ".join(self.exchanges))
         while not stop.is_set():
             self.tick()
             stop.wait(self.settings.tick_seconds)
@@ -81,9 +88,9 @@ class Bot:
         """Un signal resté en cours d'exécution = arrêt brutal pendant un achat."""
         with self.session_factory() as session:
             for sig in session.scalars(select(Signal).where(Signal.status == SignalStatus.EXECUTING)):
-                text = f"Signal #{sig.id} interrompu pendant l'achat : aucune position n'a été enregistrée."
+                text = f"Signal #{sig.id} interrompu pendant l'achat : vérifier chez Kraken si une position existe."
                 log.warning(text)
-                self.notifier.send(text)
+                self.notify(sig.account, text)
 
     def tick(self, now: datetime | None = None) -> None:
         now = now or utcnow()
@@ -107,7 +114,7 @@ class Bot:
         for sig in stale:
             if sig.status == SignalStatus.APPROVED:
                 sig.note = "ordre limite non exécuté"
-                self.notifier.send(f"Signal #{sig.id} expiré : le cours n'a pas atteint l'ordre limite.")
+                self.notify(sig.account, f"Signal #{sig.id} expiré : le cours n'a pas atteint l'ordre limite.")
             sig.status = SignalStatus.EXPIRED
             sig.decided_at = now
         session.commit()
@@ -117,7 +124,7 @@ class Bot:
         if get_setting(session, LAST_CANDLE_KEY) == expected.isoformat():
             return
 
-        candles = self.exchange.fetch_candles(self.settings.symbol, self.settings.timeframe, self.params.warmup)
+        candles = self.market.fetch_candles(self.settings.symbol, self.settings.timeframe, self.params.warmup)
         candles = candles[candles["time"] <= expected]  # écarte la bougie en cours
         if candles.empty or candles["time"].iloc[-1] != expected:
             return  # bougie pas encore publiée : nouvel essai au prochain passage
@@ -126,16 +133,20 @@ class Bot:
 
         proposal = evaluate(candles, self.params)
         set_setting(session, LAST_CANDLE_KEY, expected.isoformat())
+        session.commit()
         if proposal is None:
-            session.commit()
             return
-        if count_open_positions(session) + count_active_signals(session) >= self.settings.max_open_positions:
-            log.info("signal ignoré : limite de positions atteinte")
-            session.commit()
+        for account in self.exchanges:
+            self._propose(session, account, proposal, now)
+
+    def _propose(self, session: Session, account: str, proposal: Proposal, now: datetime) -> None:
+        if count_open_positions(session, account) + count_active_signals(session, account) >= self.settings.max_open_positions:
+            log.info("signal ignoré sur le compte %s : limite de positions atteinte", account)
             return
 
-        auto = get_mode(session) == Mode.AUTO
+        auto = get_mode(session, account) == Mode.AUTO
         sig = Signal(
+            account=account,
             created_at=now,
             symbol=self.settings.symbol,
             timeframe=self.settings.timeframe,
@@ -151,19 +162,26 @@ class Bot:
         )
         session.add(sig)
         session.commit()
-        self.notifier.send(
+        self.notify(
+            account,
             f"Signal d'achat {sig.symbol} ({sig.timeframe})\n"
             f"Clôture : {sig.price:.2f} | Ordre limite : {entry_price(sig.price, self.params):.2f}"
             f" (valable {self.settings.signal_ttl_hours:g} h)\n"
             f"Stop-loss : {sig.stop_loss:.2f} | Take-profit : {sig.take_profit:.2f}\n"
             f"RSI : {sig.rsi:.1f}\n"
-            + ("Mode automatique : ordre placé." if auto else "Mode manuel : à valider dans l'interface.")
+            + ("Mode automatique : ordre placé." if auto else "Mode manuel : à valider dans l'interface."),
         )
 
     def _execute_approved(self, session: Session, now: datetime) -> None:
         approved = session.scalars(select(Signal).where(Signal.status == SignalStatus.APPROVED).order_by(Signal.id)).all()
         for sig in approved:
-            if count_open_positions(session) >= self.settings.max_open_positions:
+            exchange = self.exchanges.get(sig.account)
+            if exchange is None:
+                sig.status = SignalStatus.FAILED
+                sig.note = "compte désactivé"
+                session.commit()
+                continue
+            if count_open_positions(session, sig.account) >= self.settings.max_open_positions:
                 sig.status = SignalStatus.FAILED
                 sig.note = "limite de positions atteinte"
                 session.commit()
@@ -173,13 +191,13 @@ class Bot:
             sig.status = SignalStatus.EXECUTING
             session.commit()
             try:
-                fill = self.exchange.limit_buy(sig.symbol, self.settings.trade_size_usdt, entry_price(sig.price, self.params))
+                fill = exchange.limit_buy(sig.symbol, self.settings.trade_size_usdt, entry_price(sig.price, self.params))
             except Exception as exc:
                 log.exception("achat en échec pour le signal %s", sig.id)
                 sig.status = SignalStatus.FAILED
                 sig.note = str(exc)[:500]
                 session.commit()
-                self.notifier.send(f"Achat {sig.symbol} en échec (signal #{sig.id}).")
+                self.notify(sig.account, f"Achat {sig.symbol} en échec (signal #{sig.id}).")
                 continue
             if fill is None:  # cours au-dessus de la limite : l'ordre reste en attente
                 sig.status = SignalStatus.APPROVED
@@ -188,6 +206,7 @@ class Bot:
 
             stop_loss, take_profit = levels(fill.price, self.params)
             position = Position(
+                account=sig.account,
                 signal_id=sig.id,
                 symbol=sig.symbol,
                 opened_at=now,
@@ -200,28 +219,32 @@ class Bot:
             sig.status = SignalStatus.EXECUTED
             session.add(position)
             session.commit()
-            self.notifier.send(
+            self.notify(
+                sig.account,
                 f"Achat exécuté : {fill.quantity:.5f} {sig.symbol} à {fill.price:.2f} ({fill.cost:.2f} USDT)\n"
-                f"Stop-loss : {stop_loss:.2f} | Take-profit : {take_profit:.2f}"
+                f"Stop-loss : {stop_loss:.2f} | Take-profit : {take_profit:.2f}",
             )
 
     def _manage_positions(self, session: Session, now: datetime) -> None:
         positions = session.scalars(select(Position).where(Position.status == PositionStatus.OPEN)).all()
         if not positions:
             return
-        price = self.exchange.fetch_price(self.settings.symbol)
+        price = self.market.fetch_price(self.settings.symbol)
         max_hold = timedelta(days=self.settings.max_hold_days)
         for position in positions:
             reason = exit_reason(position, price, now, max_hold)
             if reason is None:
                 continue
             try:
-                fill = self.exchange.market_sell(position.symbol, position.quantity)
+                exchange = self.exchanges.get(position.account)
+                if exchange is None:
+                    raise RuntimeError("compte désactivé : impossible de vendre")
+                fill = exchange.market_sell(position.symbol, position.quantity)
             except Exception:
                 log.exception("vente en échec pour la position %s", position.id)
                 if position.id not in self._sell_errors:  # un seul message, puis nouvel essai à chaque passage
                     self._sell_errors.add(position.id)
-                    self.notifier.send(f"Vente {position.symbol} en échec (position #{position.id}), nouvel essai en cours.")
+                    self.notify(position.account, f"Vente {position.symbol} en échec (position #{position.id}), nouvel essai en cours.")
                 continue
 
             self._sell_errors.discard(position.id)
@@ -231,16 +254,20 @@ class Bot:
             position.exit_reason = reason
             position.pnl = fill.cost - position.cost
             session.commit()
-            self.notifier.send(
+            self.notify(
+                position.account,
                 f"Position #{position.id} clôturée ({EXIT_LABELS[reason]})\n"
-                f"Vente à {fill.price:.2f} | Résultat : {position.pnl:+.2f} USDT"
+                f"Vente à {fill.price:.2f} | Résultat : {position.pnl:+.2f} USDT",
             )
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    bot = Bot(settings, KrakenPaper(settings.fee_pct, settings.maker_fee_pct), make_notifier(settings), make_session_factory(settings.database_url))
+    exchanges: dict[str, Exchange] = {Account.TEST: KrakenPaper(settings.fee_pct, settings.maker_fee_pct)}
+    if settings.real_enabled:
+        exchanges[Account.REAL] = KrakenLive(settings.kraken_api_key, settings.kraken_api_secret)
+    bot = Bot(settings, exchanges, make_notifier(settings), make_session_factory(settings.database_url))
 
     stop = threading.Event()
     for signum in (os_signal.SIGINT, os_signal.SIGTERM):
