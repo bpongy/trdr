@@ -1,4 +1,4 @@
-import { date, EXIT_REASON, price, quantity, signedUsdt, usdt } from "./format";
+import { date, EXIT_REASON, money, price, quantity, quote, signedMoney } from "./format";
 import type { Position } from "./types";
 
 interface Props {
@@ -10,7 +10,9 @@ interface Props {
 export default function Positions({ positions, busy, onClose }: Props) {
   const open = positions.filter((p) => p.status === "open");
   const closed = positions.filter((p) => p.status === "closed");
-  const total = closed.reduce((sum, p) => sum + (p.pnl ?? 0), 0);
+  // Un total par devise de cotation : les résultats en USDT et en USD ne s'additionnent pas.
+  const totals = new Map<string, number>();
+  for (const p of closed) totals.set(quote(p.symbol), (totals.get(quote(p.symbol)) ?? 0) + (p.pnl ?? 0));
 
   return (
     <>
@@ -20,7 +22,7 @@ export default function Positions({ positions, busy, onClose }: Props) {
         {open.map((position) => (
           <article key={position.id} className="card">
             <h3>
-              Position #{position.id} <span className="muted">ouverte le {date(position.opened_at)}</span>
+              Position #{position.id} {position.symbol} <span className="muted">ouverte le {date(position.opened_at)}</span>
             </h3>
             <dl>
               <div>
@@ -33,7 +35,7 @@ export default function Positions({ positions, busy, onClose }: Props) {
               </div>
               <div>
                 <dt>Coût</dt>
-                <dd>{usdt(position.cost)}</dd>
+                <dd>{money(position.cost, quote(position.symbol))}</dd>
               </div>
               <div>
                 <dt>Stop-loss</dt>
@@ -60,7 +62,14 @@ export default function Positions({ positions, busy, onClose }: Props) {
       <section>
         <h2>
           Positions clôturées
-          {closed.length > 0 && <span className={`total ${total < 0 ? "loss" : "gain"}`}>{signedUsdt(total)}</span>}
+          <span className="total">
+            {[...totals].map(([currency, total], i) => (
+              <span key={currency} className={total < 0 ? "loss" : "gain"}>
+                {i > 0 && " · "}
+                {signedMoney(total, currency)}
+              </span>
+            ))}
+          </span>
         </h2>
         {closed.length === 0 ? (
           <p className="muted">Aucune position clôturée.</p>
@@ -70,6 +79,7 @@ export default function Positions({ positions, busy, onClose }: Props) {
               <thead>
                 <tr>
                   <th>#</th>
+                  <th>Marché</th>
                   <th>Ouverte</th>
                   <th>Clôturée</th>
                   <th>Entrée</th>
@@ -82,12 +92,13 @@ export default function Positions({ positions, busy, onClose }: Props) {
                 {closed.map((position) => (
                   <tr key={position.id}>
                     <td>{position.id}</td>
+                    <td>{position.symbol}</td>
                     <td>{date(position.opened_at)}</td>
                     <td>{position.closed_at && date(position.closed_at)}</td>
                     <td>{price(position.entry_price)}</td>
                     <td>{position.exit_price !== null && price(position.exit_price)}</td>
                     <td>{position.exit_reason && (EXIT_REASON[position.exit_reason] ?? position.exit_reason)}</td>
-                    <td className={(position.pnl ?? 0) < 0 ? "loss" : "gain"}>{position.pnl !== null && signedUsdt(position.pnl)}</td>
+                    <td className={(position.pnl ?? 0) < 0 ? "loss" : "gain"}>{position.pnl !== null && signedMoney(position.pnl, quote(position.symbol))}</td>
                   </tr>
                 ))}
               </tbody>

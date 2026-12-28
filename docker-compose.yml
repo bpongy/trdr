@@ -44,6 +44,17 @@ services:
       api:
         condition: service_healthy
 
+  news:
+    build: ./backend
+    restart: unless-stopped
+    command: ["python", "-m", "trdr.news"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://trdr:${POSTGRES_PASSWORD}@db:5432/trdr
+    depends_on:
+      api:
+        condition: service_healthy
+
   front:
     build: ./front
     restart: unless-stopped

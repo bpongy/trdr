@@ -1,29 +1,20 @@
+import json
 from datetime import timedelta
 
-import pyotp
 import pytest
 from fastapi.testclient import TestClient
 
-from trdr.api.auth import AuthError, AuthService, hash_password, verify_password
+from trdr.api.auth import SUPER_ADMIN_EMAIL, AuthService
 from trdr.api.main import create_app
 from trdr.db import utcnow
-from trdr.models import Position, Signal, SignalStatus
+from trdr.models import Position, Signal, SignalStatus, market_key, odds_key, set_setting
 
 from .conftest import NOW
-
-PASSWORD = "un mot de passe solide"
-TOTP_SECRET = pyotp.random_base32()
 
 
 @pytest.fixture
 def auth_settings(settings):
-    return settings.model_copy(
-        update={
-            "auth_password_hash": hash_password(PASSWORD, n=2**4),
-            "auth_totp_secret": TOTP_SECRET,
-            "jwt_secret": "s" * 48,
-        }
-    )
+    return settings.model_copy(update={"google_client_id": "client-test", "jwt_secret": "s" * 48})
 
 
 @pytest.fixture
@@ -31,11 +22,14 @@ def client(auth_settings, session_factory):
     return TestClient(create_app(auth_settings, session_factory))
 
 
+def auth_headers(client) -> dict[str, str]:
+    """Jeton émis directement : la vérification du jeton Google n'est pas testée (clés publiques en ligne)."""
+    return {"Authorization": f"Bearer {client.app.state.auth.issue_token(SUPER_ADMIN_EMAIL)}"}
+
+
 @pytest.fixture
 def headers(client):
-    response = client.post("/api/auth/login", json={"password": PASSWORD, "code": pyotp.TOTP(TOTP_SECRET).now()})
-    assert response.status_code == 200
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+    return auth_headers(client)
 
 
 def add_signal(session_factory, **overrides) -> int:
@@ -50,63 +44,25 @@ def add_signal(session_factory, **overrides) -> int:
         return sig.id
 
 
-def test_password_hash():
-    stored = hash_password(PASSWORD, n=2**4)
-    assert "$" not in stored
-    assert verify_password(PASSWORD, stored)
-    assert not verify_password("autre", stored)
-    assert not verify_password(PASSWORD, "n'importe quoi")
-
-
 def test_health_is_public_and_the_rest_is_not(client):
     assert client.get("/api/health").json() == {"status": "ok"}
-    for path in ("/api/status", "/api/signals", "/api/positions"):
+    for path in ("/api/status", "/api/signals", "/api/positions", "/api/market"):
         assert client.get(path).status_code == 401
     assert client.get("/api/status", headers={"Authorization": "Bearer faux"}).status_code == 401
     assert client.post("/api/signals/1/approve").status_code == 401
     assert client.put("/api/settings/mode", json={"mode": "auto"}).status_code == 401
 
 
-def test_login_needs_password_and_code(client):
-    code = pyotp.TOTP(TOTP_SECRET).now()
-    assert client.post("/api/auth/login", json={"password": "faux", "code": code}).status_code == 401
-    assert client.post("/api/auth/login", json={"password": PASSWORD, "code": "000000"}).status_code == 401
-
-
-def test_code_cannot_be_reused(auth_settings):
-    auth = AuthService(auth_settings)
-    now = utcnow()
-    code = pyotp.TOTP(TOTP_SECRET).at(now)
-    assert auth.verify_token(auth.login(PASSWORD, code, now))
-    with pytest.raises(AuthError) as error:
-        auth.login(PASSWORD, code, now)
-    assert error.value.status_code == 401
-    later = now + timedelta(seconds=30)
-    assert auth.login(PASSWORD, pyotp.TOTP(TOTP_SECRET).at(later), later)
-
-
-def test_lockout_after_repeated_failures(auth_settings):
-    auth = AuthService(auth_settings)
-    code = pyotp.TOTP(TOTP_SECRET).at(NOW)
-    for _ in range(5):
-        with pytest.raises(AuthError):
-            auth.login("faux", code, NOW)
-    with pytest.raises(AuthError) as error:
-        auth.login(PASSWORD, code, NOW)
-    assert error.value.status_code == 429
-    later = NOW + timedelta(minutes=16)
-    assert auth.login(PASSWORD, pyotp.TOTP(TOTP_SECRET).at(later), later)
-
-
 def test_expired_token_is_refused(auth_settings):
     auth = AuthService(auth_settings)
-    past = utcnow() - timedelta(days=2)
-    assert not auth.verify_token(auth.login(PASSWORD, pyotp.TOTP(TOTP_SECRET).at(past), past))
+    assert auth.verify_token(auth.issue_token(SUPER_ADMIN_EMAIL))
+    assert not auth.verify_token(auth.issue_token(SUPER_ADMIN_EMAIL, utcnow() - timedelta(days=2)))
 
 
 def test_without_auth_config_everything_is_closed(settings, session_factory):
     client = TestClient(create_app(settings, session_factory))
-    assert client.post("/api/auth/login", json={"password": "", "code": ""}).status_code == 503
+    assert client.get("/api/auth/config").json() == {"google_client_id": None}
+    assert client.post("/api/auth/google", json={"credential": ""}).status_code == 503
     assert client.get("/api/status").status_code == 401
 
 
@@ -116,19 +72,18 @@ def modes(client, headers):
 
 def test_status_and_mode(client, headers):
     status = client.get("/api/status", headers=headers).json()
-    assert [(a["account"], a["enabled"], a["mode"]) for a in status["accounts"]] == [("test", True, "manual"), ("real", False, "manual")]
-    assert client.put("/api/settings/mode", json={"account": "test", "mode": "auto"}, headers=headers).status_code == 200
-    assert modes(client, headers) == {"test": "auto", "real": "manual"}
-    assert client.put("/api/settings/mode", json={"account": "test", "mode": "live"}, headers=headers).status_code == 422
+    assert [(a["account"], a["enabled"], a["mode"]) for a in status["accounts"]] == [("test", True, "auto"), ("real", False, "manual")]
+    assert client.put("/api/settings/mode", json={"account": "test", "mode": "manual"}, headers=headers).status_code == 422
+    assert client.put("/api/settings/mode", json={"account": "real", "mode": "live"}, headers=headers).status_code == 422
     assert client.put("/api/settings/mode", json={"account": "real", "mode": "auto"}, headers=headers).status_code == 409
 
 
 def test_real_account_when_configured(auth_settings, session_factory):
     settings = auth_settings.model_copy(update={"real_enabled": True, "kraken_api_key": "k", "kraken_api_secret": "s"})
     client = TestClient(create_app(settings, session_factory))
-    headers = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'password': PASSWORD, 'code': pyotp.TOTP(TOTP_SECRET).now()}).json()['access_token']}"}
+    headers = auth_headers(client)
     assert client.put("/api/settings/mode", json={"account": "real", "mode": "auto"}, headers=headers).status_code == 200
-    assert modes(client, headers) == {"test": "manual", "real": "auto"}
+    assert modes(client, headers) == {"test": "auto", "real": "auto"}
 
 
 def test_approve_and_reject(client, headers, session_factory):
@@ -165,3 +120,30 @@ def test_close_position(client, headers, session_factory):
     assert body["opened_at"].endswith("Z") or body["opened_at"].endswith("+00:00")
     assert len(client.get("/api/positions?status=open", headers=headers).json()) == 1
     assert client.get("/api/positions?status=closed", headers=headers).json() == []
+
+
+def candle_state(close, rsi, **conditions):
+    return {"time": NOW.isoformat(), "close": close, "sma_slow": 95.0, "bb_upper": 110.0, "rsi": rsi,
+            "trend": True, "breakout": False, "momentum": False} | conditions  # fmt: skip
+
+
+def test_market(client, headers, session_factory):
+    assert client.get("/api/market", headers=headers).json() == [{"symbol": "ETH/USDT", "live": None, "odds": None}]
+
+    stats = {"count": 10, "win_rate": 0.4, "avg_return": 0.01}
+    with session_factory() as session:
+        set_setting(session, market_key("ETH/USDT"), json.dumps({
+            "updated_at": NOW.isoformat(), "price": 101.0, "change_24h": 0.02, "last_close": NOW.isoformat(), "next_close": NOW.isoformat(),
+            "closed": candle_state(100.0, 48.0), "live": candle_state(101.0, 57.3),
+        }))  # fmt: skip
+        set_setting(session, odds_key("ETH/USDT"), json.dumps({
+            "computed_at": NOW.isoformat(), "since": NOW.isoformat(), "until": NOW.isoformat(),
+            "strategy": stats, "any_time": stats,
+            "buckets": [stats | {"above_sma": True, "rsi_from": 40}, stats | {"above_sma": True, "rsi_from": 50, "count": 7}],
+        }))  # fmt: skip
+        session.commit()
+
+    market = client.get("/api/market", headers=headers).json()[0]
+    assert market["live"]["live"]["rsi"] == 57.3
+    assert market["odds"]["now"] == stats | {"above_sma": True, "rsi_from": 50, "count": 7}  # RSI en cours : 57,3
+    assert "buckets" not in market["odds"]

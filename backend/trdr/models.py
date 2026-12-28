@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, String, UniqueConstraint, select
+from sqlalchemy import ForeignKey, String, Text, UniqueConstraint, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .db import Base, UTCDateTime, utcnow
@@ -80,11 +80,36 @@ class Position(Base):
     pnl: Mapped[float | None] = mapped_column(default=None)
 
 
+class News(Base):
+    """Actualité ETH lue sur un flux RSS, notée par l'IA (sans clé : pas de note)."""
+
+    __tablename__ = "news"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url: Mapped[str] = mapped_column(String(1000), unique=True)
+    source: Mapped[str] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(500))
+    published_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    impact: Mapped[int | None] = mapped_column(default=None)  # 0 à 10
+    direction: Mapped[str | None] = mapped_column(String(8), default=None)  # up, down, neutral
+    summary: Mapped[str | None] = mapped_column(String(1000), default=None)  # résumé en français
+    notified: Mapped[bool] = mapped_column(default=False)  # alerte Telegram envoyée
+
+
 class Setting(Base):
     __tablename__ = "settings"
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
-    value: Mapped[str] = mapped_column(String(255))
+    value: Mapped[str] = mapped_column(Text)  # texte ou JSON (état du marché publié par le robot)
+
+
+# État d'un marché publié par le robot pour l'interface (JSON)
+def market_key(symbol: str) -> str:
+    return f"market:live:{symbol}"
+
+
+def odds_key(symbol: str) -> str:
+    return f"market:odds:{symbol}"
 
 
 def get_setting(session: Session, key: str, default: str | None = None) -> str | None:
@@ -105,15 +130,17 @@ def mode_key(account: str) -> str:
 
 
 def get_mode(session: Session, account: str) -> str:
-    """Mode manuel par défaut : rien n'est acheté sans validation."""
+    """Compte test toujours automatique. Compte réel : manuel par défaut, rien n'est acheté sans validation."""
+    if account == Account.TEST:
+        return Mode.AUTO
     return get_setting(session, mode_key(account), Mode.MANUAL)
 
 
-def count_open_positions(session: Session, account: str) -> int:
-    query = select(Position.id).where(Position.status == PositionStatus.OPEN, Position.account == account)
+def count_open_positions(session: Session, account: str, symbol: str) -> int:
+    query = select(Position.id).where(Position.status == PositionStatus.OPEN, Position.account == account, Position.symbol == symbol)
     return len(session.scalars(query).all())
 
 
-def count_active_signals(session: Session, account: str) -> int:
-    query = select(Signal.id).where(Signal.status.in_(SignalStatus.ACTIVE), Signal.account == account)
+def count_active_signals(session: Session, account: str, symbol: str) -> int:
+    query = select(Signal.id).where(Signal.status.in_(SignalStatus.ACTIVE), Signal.account == account, Signal.symbol == symbol)
     return len(session.scalars(query).all())

@@ -67,7 +67,7 @@ def settings(tmp_path):
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         sma_fast=3,
         sma_slow=5,
-        trade_size_usdt=20.0,
+        trade_size=20.0,
     )
 
 

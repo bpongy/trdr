@@ -163,7 +163,8 @@ button.link {
 
 /* --- tableau de bord --- */
 
-.dashboard header {
+.dashboard header,
+.watch header {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -185,6 +186,9 @@ button.link {
 
 .segmented button:last-child {
   border-radius: 0 6px 6px 0;
+}
+
+.segmented button + button {
   margin-left: -1px;
 }
 
@@ -199,8 +203,14 @@ button.link {
   margin: 8px 0 0;
 }
 
-.accounts {
+.accounts,
+.markets {
   margin-bottom: 12px;
+}
+
+.markets {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .accounts .count {
@@ -327,4 +337,65 @@ td small {
   text-align: center;
   font-size: 0.85rem;
   margin-top: 24px;
+}
+
+/* --- marché --- */
+
+.market p {
+  margin: 0 0 8px;
+}
+
+.market p:last-child {
+  margin-bottom: 0;
+}
+
+.price-now {
+  font-size: 1.6rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-now span {
+  font-size: 1rem;
+  font-weight: normal;
+}
+
+.note {
+  font-size: 0.85rem;
+  margin: 8px 0 0;
+}
+
+/* --- actualités --- */
+
+.news {
+  list-style: none;
+  padding: 0 16px;
+}
+
+.news li {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.news li:last-child {
+  border-bottom: 0;
+}
+
+.news p {
+  margin: 4px 0 0;
+}
+
+.news p.muted {
+  margin: 0 0 2px;
+  font-size: 0.85rem;
+}
+
+.news a {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.badge.strong {
+  background: var(--warning);
+  color: #1c1e21;
 }

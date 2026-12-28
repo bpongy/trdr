@@ -4,12 +4,22 @@ import type { Signal, Status } from "./types";
 interface Props {
   signals: Signal[];
   status: Status;
+  manual: boolean;
   busy: boolean;
   onDecide: (id: number, decision: "approve" | "reject") => void;
 }
 
-export default function Signals({ signals, status, busy, onDecide }: Props) {
-  const expiresAt = (signal: Signal) => new Date(signal.created_at).getTime() + status.signal_ttl_hours * 3_600_000;
+export default function Signals({ signals, status, manual, busy, onDecide }: Props) {
+  // Ordre limite et échéance dépendent des réglages du marché du signal (inconnus s'il n'est plus suivi).
+  const rules = (signal: Signal) => status.markets.find((m) => m.symbol === signal.symbol);
+  const limit = (signal: Signal) => {
+    const own = rules(signal);
+    return own ? price(signal.price * (1 - own.entry_offset_pct)) : "–";
+  };
+  const expiresIn = (signal: Signal) => {
+    const own = rules(signal);
+    return own ? remaining(new Date(signal.created_at).getTime() + own.signal_ttl_hours * 3_600_000) : "–";
+  };
   const pending = signals.filter((s) => s.status === "pending");
   const history = signals.filter((s) => s.status !== "pending");
 
@@ -17,11 +27,12 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
     <section>
       <h2>Signaux</h2>
 
-      {pending.length === 0 && <p className="muted">Aucun signal à valider.</p>}
+      {manual && pending.length === 0 && <p className="muted">Aucun signal à valider.</p>}
+      {!manual && signals.length === 0 && <p className="muted">Aucun signal pour l'instant.</p>}
       {pending.map((signal) => (
         <article key={signal.id} className="card signal">
           <h3>
-            Signal #{signal.id} <span className="muted">bougie du {date(signal.candle_time)}</span>
+            Signal #{signal.id} {signal.symbol} <span className="muted">bougie du {date(signal.candle_time)}</span>
           </h3>
           <dl>
             <div>
@@ -30,7 +41,7 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
             </div>
             <div>
               <dt>Ordre limite</dt>
-              <dd>{price(signal.price * (1 - status.entry_offset_pct))}</dd>
+              <dd>{limit(signal)}</dd>
             </div>
             <div>
               <dt>Stop-loss</dt>
@@ -46,7 +57,7 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
             </div>
             <div>
               <dt>Expire dans</dt>
-              <dd>{remaining(expiresAt(signal))}</dd>
+              <dd>{expiresIn(signal)}</dd>
             </div>
           </dl>
           <div className="actions">
@@ -66,6 +77,7 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
             <thead>
               <tr>
                 <th>#</th>
+                <th>Marché</th>
                 <th>Date</th>
                 <th>Clôture</th>
                 <th>Stop-loss</th>
@@ -78,6 +90,7 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
               {history.map((signal) => (
                 <tr key={signal.id}>
                   <td>{signal.id}</td>
+                  <td>{signal.symbol}</td>
                   <td>{date(signal.created_at)}</td>
                   <td>{price(signal.price)}</td>
                   <td>{price(signal.stop_loss)}</td>
@@ -85,7 +98,7 @@ export default function Signals({ signals, status, busy, onDecide }: Props) {
                   <td>{rsi(signal.rsi)}</td>
                   <td>
                     <span className={`badge ${signal.status}`}>{SIGNAL_STATUS[signal.status] ?? signal.status}</span>
-                    {signal.status === "approved" && <small> expire dans {remaining(expiresAt(signal))}</small>}
+                    {signal.status === "approved" && <small> expire dans {expiresIn(signal)}</small>}
                     {signal.note && <small> {signal.note}</small>}
                   </td>
                 </tr>

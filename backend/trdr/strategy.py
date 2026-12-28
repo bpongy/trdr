@@ -8,6 +8,7 @@
 Les fonctions ne reçoivent que des bougies clôturées.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -24,6 +25,12 @@ def timeframe_delta(timeframe: str) -> timedelta:
         return timedelta(seconds=int(timeframe[:-1]) * _UNITS[timeframe[-1]])
     except (KeyError, ValueError):
         raise ValueError(f"unité de temps non gérée : {timeframe!r} (ex. 15m, 4h, 1d)") from None
+
+
+def format_price(price: float) -> str:
+    """Cours avec 6 chiffres significatifs et 2 décimales au moins : 2950.12, 1.06811, 150.123."""
+    decimals = min(max(5 - math.floor(math.log10(price)), 2), 8) if price > 0 else 2
+    return f"{price:.{decimals}f}"
 
 
 def last_closed_candle_open(now: datetime, tf: timedelta) -> datetime:
@@ -95,11 +102,37 @@ def add_indicators(df: pd.DataFrame, p: StrategyParams) -> pd.DataFrame:
     return out
 
 
+def conditions(row, p: StrategyParams) -> dict[str, bool]:
+    """Conditions d'achat à la clôture de la bougie `row` (ligne de add_indicators).
+
+    Un indicateur pas encore calculable (NaN) rend sa condition fausse.
+    """
+    return {
+        "trend": bool(row.close > row.sma_slow),
+        "breakout": bool(row.close > row.bb_upper),
+        "momentum": bool(row.rsi > p.rsi_min),
+    }
+
+
 def is_entry(row, p: StrategyParams) -> bool:
     """Signal d'achat à la clôture de la bougie `row` (ligne de add_indicators)."""
-    if any(pd.isna(v) for v in (row.sma_slow, row.rsi, row.bb_upper)):
-        return False
-    return bool(row.close > row.sma_slow and row.close > row.bb_upper and row.rsi > p.rsi_min)
+    return all(conditions(row, p).values())
+
+
+def candle_state(row, p: StrategyParams) -> dict:
+    """Indicateurs et conditions d'achat d'une bougie, pour l'interface (JSON)."""
+
+    def number(value) -> float | None:
+        return None if pd.isna(value) else float(value)
+
+    return {
+        "time": pd.Timestamp(row.time).isoformat(),
+        "close": float(row.close),
+        "sma_slow": number(row.sma_slow),
+        "bb_upper": number(row.bb_upper),
+        "rsi": number(row.rsi),
+        **conditions(row, p),
+    }
 
 
 def evaluate(df: pd.DataFrame, p: StrategyParams) -> Proposal | None:

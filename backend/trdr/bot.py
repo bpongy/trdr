@@ -1,23 +1,31 @@
 """Boucle du robot.
 
 À chaque passage : expire les signaux trop vieux, cherche un signal sur la dernière
-bougie clôturée, vérifie si l'ordre limite des signaux validés est atteint, puis
-surveille les positions ouvertes.
-La stratégie est évaluée une fois ; chaque compte actif (test, et réel s'il est
-configuré) reçoit son propre signal, a son propre mode et passe ses ordres sur son
-propre exchange. Le robot est le seul processus qui passe les ordres : l'API ne fait
+bougie clôturée de chaque marché, vérifie si l'ordre limite des signaux validés est atteint,
+puis surveille les positions ouvertes. Publie enfin l'état de chaque marché pour l'interface,
+et une fois par jour les fréquences de gain observées sur son historique.
+Chaque marché (MARKETS) a ses réglages, ses signaux et ses positions ; un marché en échec ne
+bloque pas les autres. La stratégie est évaluée une fois par marché ; chaque compte actif
+(test, et réel s'il est configuré) reçoit son propre signal, a son propre mode et passe ses
+ordres sur son propre exchange. Le robot est le seul processus qui passe les ordres : l'API ne fait
 que marquer les signaux et les positions, il s'en charge au passage suivant.
 """
 
+import json
 import logging
 import signal as os_signal
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+
+import pandas as pd
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from .config import Settings, get_settings
+from .backtest import HISTORY_START, cap_wicks, fetch_history, odds
+from .config import MarketSettings, Settings, get_settings
 from .db import make_session_factory, utcnow
 from .exchange import Exchange, KrakenLive, KrakenPaper
 from .models import (
@@ -31,14 +39,31 @@ from .models import (
     count_open_positions,
     get_mode,
     get_setting,
+    market_key,
+    odds_key,
     set_setting,
 )
 from .notifier import Notifier, make_notifier
-from .strategy import Proposal, StrategyParams, entry_price, evaluate, last_closed_candle_open, levels, timeframe_delta
+from .strategy import (
+    Proposal,
+    StrategyParams,
+    add_indicators,
+    candle_state,
+    entry_price,
+    evaluate,
+    format_price,
+    last_closed_candle_open,
+    levels,
+    timeframe_delta,
+)
 
 log = logging.getLogger("trdr.bot")
 
-LAST_CANDLE_KEY = "last_evaluated_candle"
+
+
+def last_candle_key(symbol: str) -> str:
+    return f"last_evaluated_candle:{symbol}"
+
 
 EXIT_LABELS = {
     "stop_loss": "stop-loss atteint",
@@ -60,16 +85,48 @@ def exit_reason(position: Position, price: float, now: datetime, max_hold: timed
     return None
 
 
+def quote(symbol: str) -> str:
+    """Devise de cotation : 'EUR/USD' -> 'USD'."""
+    return symbol.partition("/")[2]
+
+
+@dataclass(frozen=True)
+class Market:
+    """Un marché et ses réglages."""
+
+    symbol: str
+    settings: MarketSettings
+    params: StrategyParams
+    tf: timedelta
+
+    @classmethod
+    def of(cls, settings: Settings, symbol: str) -> "Market":
+        own = settings.market(symbol)
+        return cls(symbol, own, StrategyParams.from_settings(own), timeframe_delta(own.timeframe))
+
+
 class Bot:
-    def __init__(self, settings: Settings, exchanges: dict[str, Exchange], notifier: Notifier, session_factory: sessionmaker[Session]):
+    def __init__(
+        self,
+        settings: Settings,
+        exchanges: dict[str, Exchange],
+        notifier: Notifier,
+        session_factory: sessionmaker[Session],
+        history: Callable[[Market], pd.DataFrame] | None = None,
+    ):
         self.settings = settings
         self.exchanges = exchanges  # par compte ; le compte test est toujours présent
-        self.market = exchanges[Account.TEST]  # cours et bougies, communs aux comptes
+        self.feed = exchanges[Account.TEST]  # cours et bougies, communs aux comptes
         self.notifier = notifier
         self.session_factory = session_factory
-        self.params = StrategyParams.from_settings(settings)
-        self.tf = timeframe_delta(settings.timeframe)
+        self.markets = {symbol: Market.of(settings, symbol) for symbol in settings.markets}
         self._sell_errors: set[int] = set()
+        self.history = history  # long historique de bougies d'un marché pour les fréquences de gain, None : pas de calcul
+        self._odds_due: dict[str, datetime] = {}  # par marché
+
+    def market(self, symbol: str) -> Market:
+        """Marché d'un signal ou d'une position. Retiré de MARKETS depuis, il garde les réglages communs."""
+        return self.markets.get(symbol) or Market.of(self.settings, symbol)
 
     # --- boucle -----------------------------------------------------------------
 
@@ -78,7 +135,8 @@ class Bot:
 
     def run_forever(self, stop: threading.Event) -> None:
         self.startup_check()
-        log.info("robot démarré : %s %s, comptes %s", self.settings.symbol, self.settings.timeframe, ", ".join(self.exchanges))
+        markets = ", ".join(f"{m.symbol} {m.settings.timeframe}" for m in self.markets.values())
+        log.info("robot démarré : %s, comptes %s", markets, ", ".join(self.exchanges))
         while not stop.is_set():
             self.tick()
             stop.wait(self.settings.tick_seconds)
@@ -94,24 +152,28 @@ class Bot:
 
     def tick(self, now: datetime | None = None) -> None:
         now = now or utcnow()
-        steps = (self._expire_signals, self._evaluate, self._execute_approved, self._manage_positions)
+        markets = list(self.markets.values())
+        steps: list[tuple[Callable, tuple]] = [(self._expire_signals, ())]
+        steps += [(self._evaluate, (market,)) for market in markets]
+        steps += [(self._execute_approved, ()), (self._manage_positions, ())]
+        steps += [(step, (market,)) for market in markets for step in (self._publish_market, self._refresh_odds)]
         with self.session_factory() as session:
-            for step in steps:
-                # Une étape en échec (réseau, Kraken) ne doit pas bloquer les suivantes,
-                # en particulier la surveillance des positions.
+            for step, args in steps:
+                # Une étape en échec (réseau, Kraken) ne doit bloquer ni les suivantes ni les
+                # autres marchés, en particulier la surveillance des positions.
                 try:
-                    step(session, now)
+                    step(session, now, *args)
                 except Exception:
                     session.rollback()
-                    log.exception("étape %s en échec", step.__name__)
+                    log.exception("étape %s%s en échec", step.__name__, "".join(f" {market.symbol}" for market in args))
 
     # --- étapes -----------------------------------------------------------------
 
     def _expire_signals(self, session: Session, now: datetime) -> None:
-        limit = now - timedelta(hours=self.settings.signal_ttl_hours)
         waiting = (SignalStatus.PENDING, SignalStatus.APPROVED)
-        stale = session.scalars(select(Signal).where(Signal.status.in_(waiting), Signal.created_at < limit)).all()
-        for sig in stale:
+        for sig in session.scalars(select(Signal).where(Signal.status.in_(waiting))).all():
+            if now - sig.created_at <= timedelta(hours=self.market(sig.symbol).settings.signal_ttl_hours):
+                continue
             if sig.status == SignalStatus.APPROVED:
                 sig.note = "ordre limite non exécuté"
                 self.notify(sig.account, f"Signal #{sig.id} expiré : le cours n'a pas atteint l'ordre limite.")
@@ -119,37 +181,39 @@ class Bot:
             sig.decided_at = now
         session.commit()
 
-    def _evaluate(self, session: Session, now: datetime) -> None:
-        expected = last_closed_candle_open(now, self.tf)
-        if get_setting(session, LAST_CANDLE_KEY) == expected.isoformat():
+    def _evaluate(self, session: Session, now: datetime, market: Market) -> None:
+        expected = last_closed_candle_open(now, market.tf)
+        key = last_candle_key(market.symbol)
+        if get_setting(session, key) == expected.isoformat():
             return
 
-        candles = self.market.fetch_candles(self.settings.symbol, self.settings.timeframe, self.params.warmup)
+        candles = self.feed.fetch_candles(market.symbol, market.settings.timeframe, market.params.warmup)
         candles = candles[candles["time"] <= expected]  # écarte la bougie en cours
         if candles.empty or candles["time"].iloc[-1] != expected:
             return  # bougie pas encore publiée : nouvel essai au prochain passage
-        if len(candles) < self.params.sma_slow + 1:
-            log.warning("historique insuffisant : %d bougies pour une moyenne sur %d", len(candles), self.params.sma_slow)
+        if len(candles) < market.params.sma_slow + 1:
+            log.warning("%s : historique insuffisant, %d bougies pour une moyenne sur %d", market.symbol, len(candles), market.params.sma_slow)
 
-        proposal = evaluate(candles, self.params)
-        set_setting(session, LAST_CANDLE_KEY, expected.isoformat())
+        proposal = evaluate(candles, market.params)
+        set_setting(session, key, expected.isoformat())
         session.commit()
         if proposal is None:
             return
         for account in self.exchanges:
-            self._propose(session, account, proposal, now)
+            self._propose(session, account, market, proposal, now)
 
-    def _propose(self, session: Session, account: str, proposal: Proposal, now: datetime) -> None:
-        if count_open_positions(session, account) + count_active_signals(session, account) >= self.settings.max_open_positions:
-            log.info("signal ignoré sur le compte %s : limite de positions atteinte", account)
+    def _propose(self, session: Session, account: str, market: Market, proposal: Proposal, now: datetime) -> None:
+        busy = count_open_positions(session, account, market.symbol) + count_active_signals(session, account, market.symbol)
+        if busy >= market.settings.max_open_positions:
+            log.info("signal %s ignoré sur le compte %s : limite de positions atteinte", market.symbol, account)
             return
 
         auto = get_mode(session, account) == Mode.AUTO
         sig = Signal(
             account=account,
             created_at=now,
-            symbol=self.settings.symbol,
-            timeframe=self.settings.timeframe,
+            symbol=market.symbol,
+            timeframe=market.settings.timeframe,
             candle_time=proposal.candle_time,
             price=proposal.price,
             stop_loss=proposal.stop_loss,
@@ -165,9 +229,9 @@ class Bot:
         self.notify(
             account,
             f"Signal d'achat {sig.symbol} ({sig.timeframe})\n"
-            f"Clôture : {sig.price:.2f} | Ordre limite : {entry_price(sig.price, self.params):.2f}"
-            f" (valable {self.settings.signal_ttl_hours:g} h)\n"
-            f"Stop-loss : {sig.stop_loss:.2f} | Take-profit : {sig.take_profit:.2f}\n"
+            f"Clôture : {format_price(sig.price)} | Ordre limite : {format_price(entry_price(sig.price, market.params))}"
+            f" (valable {market.settings.signal_ttl_hours:g} h)\n"
+            f"Stop-loss : {format_price(sig.stop_loss)} | Take-profit : {format_price(sig.take_profit)}\n"
             f"RSI : {sig.rsi:.1f}\n"
             + ("Mode automatique : ordre placé." if auto else "Mode manuel : à valider dans l'interface."),
         )
@@ -181,7 +245,8 @@ class Bot:
                 sig.note = "compte désactivé"
                 session.commit()
                 continue
-            if count_open_positions(session, sig.account) >= self.settings.max_open_positions:
+            market = self.market(sig.symbol)
+            if count_open_positions(session, sig.account, sig.symbol) >= market.settings.max_open_positions:
                 sig.status = SignalStatus.FAILED
                 sig.note = "limite de positions atteinte"
                 session.commit()
@@ -191,7 +256,7 @@ class Bot:
             sig.status = SignalStatus.EXECUTING
             session.commit()
             try:
-                fill = exchange.limit_buy(sig.symbol, self.settings.trade_size_usdt, entry_price(sig.price, self.params))
+                fill = exchange.limit_buy(sig.symbol, market.settings.trade_size, entry_price(sig.price, market.params))
             except Exception as exc:
                 log.exception("achat en échec pour le signal %s", sig.id)
                 sig.status = SignalStatus.FAILED
@@ -204,7 +269,7 @@ class Bot:
                 session.commit()
                 continue
 
-            stop_loss, take_profit = levels(fill.price, self.params)
+            stop_loss, take_profit = levels(fill.price, market.params)
             position = Position(
                 account=sig.account,
                 signal_id=sig.id,
@@ -221,18 +286,24 @@ class Bot:
             session.commit()
             self.notify(
                 sig.account,
-                f"Achat exécuté : {fill.quantity:.5f} {sig.symbol} à {fill.price:.2f} ({fill.cost:.2f} USDT)\n"
-                f"Stop-loss : {stop_loss:.2f} | Take-profit : {take_profit:.2f}",
+                f"Achat exécuté : {fill.quantity:.5f} {sig.symbol} à {format_price(fill.price)} ({fill.cost:.2f} {quote(sig.symbol)})\n"
+                f"Stop-loss : {format_price(stop_loss)} | Take-profit : {format_price(take_profit)}",
             )
 
     def _manage_positions(self, session: Session, now: datetime) -> None:
         positions = session.scalars(select(Position).where(Position.status == PositionStatus.OPEN)).all()
-        if not positions:
-            return
-        price = self.market.fetch_price(self.settings.symbol)
-        max_hold = timedelta(days=self.settings.max_hold_days)
+        prices: dict[str, float | None] = {}
         for position in positions:
-            reason = exit_reason(position, price, now, max_hold)
+            if position.symbol not in prices:
+                try:
+                    prices[position.symbol] = self.feed.fetch_price(position.symbol)
+                except Exception:  # les positions des autres marchés restent surveillées
+                    log.exception("cours %s indisponible", position.symbol)
+                    prices[position.symbol] = None
+            price = prices[position.symbol]
+            if price is None:
+                continue
+            reason = exit_reason(position, price, now, timedelta(days=self.market(position.symbol).settings.max_hold_days))
             if reason is None:
                 continue
             try:
@@ -256,18 +327,71 @@ class Bot:
             session.commit()
             self.notify(
                 position.account,
-                f"Position #{position.id} clôturée ({EXIT_LABELS[reason]})\n"
-                f"Vente à {fill.price:.2f} | Résultat : {position.pnl:+.2f} USDT",
+                f"Position #{position.id} {position.symbol} clôturée ({EXIT_LABELS[reason]})\n"
+                f"Vente à {format_price(fill.price)} | Résultat : {position.pnl:+.2f} {quote(position.symbol)}",
             )
+
+    def _publish_market(self, session: Session, now: datetime, market: Market) -> None:
+        """Cours et conditions d'achat, sur la dernière bougie clôturée et sur la bougie en cours
+        (comme si elle clôturait au cours actuel)."""
+        last_closed = last_closed_candle_open(now, market.tf)
+        ind = add_indicators(self.feed.fetch_candles(market.symbol, market.settings.timeframe, market.params.warmup), market.params)
+        closed = ind[ind["time"] <= last_closed]
+        if closed.empty:
+            return
+        live = ind.iloc[-1]
+        day_ago = ind[ind["time"] <= live.time - timedelta(days=1)]
+        snapshot = {
+            "updated_at": now.isoformat(),
+            "price": float(live.close),
+            "change_24h": float(live.close / day_ago["close"].iloc[-1] - 1) if not day_ago.empty else None,
+            "last_close": (last_closed + market.tf).isoformat(),  # dernière analyse
+            "next_close": (last_closed + 2 * market.tf).isoformat(),  # prochaine analyse
+            "closed": candle_state(closed.iloc[-1], market.params),
+            "live": candle_state(live, market.params),
+        }
+        set_setting(session, market_key(market.symbol), json.dumps(snapshot))
+        session.commit()
+
+    def _refresh_odds(self, session: Session, now: datetime, market: Market) -> None:
+        due = self._odds_due.get(market.symbol)
+        if self.history is None or (due and now < due):
+            return
+        self._odds_due[market.symbol] = now + timedelta(hours=1)  # en cas d'échec, nouvel essai dans une heure
+        df = self.history(market)
+        result = odds(
+            df,
+            market.params,
+            tf=market.tf,
+            max_hold=timedelta(days=market.settings.max_hold_days),
+            order_ttl=timedelta(hours=market.settings.signal_ttl_hours),
+            fee_pct=market.settings.fee_pct,
+            maker_fee_pct=market.settings.maker_fee_pct,
+        )
+        result |= {
+            "computed_at": now.isoformat(),
+            "since": df["time"].iloc[0].isoformat(),
+            "until": (df["time"].iloc[-1] + market.tf).isoformat(),
+        }
+        set_setting(session, odds_key(market.symbol), json.dumps(result))
+        session.commit()
+        self._odds_due[market.symbol] = now + timedelta(days=1)
+
+
+def load_history(market: Market) -> pd.DataFrame:
+    """Historique public depuis HISTORY_START (Kraken ne fournit que 720 bougies)."""
+    own = market.settings
+    df = fetch_history(market.symbol, own.timeframe, (utcnow() - HISTORY_START).days, own.history_source)
+    return cap_wicks(df, own.wick_cap_pct)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    exchanges: dict[str, Exchange] = {Account.TEST: KrakenPaper(settings.fee_pct, settings.maker_fee_pct)}
+    exchanges: dict[str, Exchange] = {Account.TEST: KrakenPaper(settings)}
     if settings.real_enabled:
         exchanges[Account.REAL] = KrakenLive(settings.kraken_api_key, settings.kraken_api_secret)
-    bot = Bot(settings, exchanges, make_notifier(settings), make_session_factory(settings.database_url))
+    bot = Bot(settings, exchanges, make_notifier(settings), make_session_factory(settings.database_url), load_history)
 
     stop = threading.Event()
     for signum in (os_signal.SIGINT, os_signal.SIGTERM):

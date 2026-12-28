@@ -5,6 +5,8 @@ from typing import Protocol
 
 import pandas as pd
 
+from .config import Settings
+
 CANDLE_COLUMNS = ["time", "open", "high", "low", "close", "volume"]
 
 
@@ -20,7 +22,9 @@ class Fill:
 class Exchange(Protocol):
     def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame: ...
 
-    def fetch_price(self, symbol: str) -> float: ...
+    def fetch_price(self, symbol: str) -> float:
+        """Prix auquel une vente au marché s'exécuterait maintenant."""
+        ...
 
     def limit_buy(self, symbol: str, quote_amount: float, limit_price: float) -> Fill | None:
         """Achat à `limit_price` au plus si le cours l'atteint maintenant, sinon None."""
@@ -51,7 +55,9 @@ class KrakenMarket:
         return candles_frame(self._client.fetch_ohlcv(symbol, timeframe, limit=min(limit, self.MAX_CANDLES)))
 
     def fetch_price(self, symbol: str) -> float:
-        return float(self._client.fetch_ticker(symbol)["last"])
+        # Meilleur prix acheteur, pas le dernier prix échangé : sur un carnet mince (EUR/USD), une
+        # transaction isolée loin du cours déclencherait un stop-loss ou un take-profit à tort.
+        return float(self._client.fetch_ticker(symbol)["bid"])
 
 
 class KrakenPaper(KrakenMarket):
@@ -61,21 +67,21 @@ class KrakenPaper(KrakenMarket):
     connaît que le résultat simulé enregistré en base.
     """
 
-    def __init__(self, fee_pct: float, maker_fee_pct: float):
+    def __init__(self, settings: Settings):
         super().__init__()
-        self.fee_pct = fee_pct  # ordres au marché
-        self.maker_fee_pct = maker_fee_pct  # ordres limites qui attendent dans le carnet
+        self._settings = settings  # frais de chaque marché
 
     def limit_buy(self, symbol: str, quote_amount: float, limit_price: float) -> Fill | None:
         # L'ordre attend dans le carnet : il est exécuté à son prix dès que le prix vendeur
-        # le rejoint. Les frais sont prélevés sur le montant.
+        # le rejoint. Les frais (ordre limite) sont prélevés sur le montant.
         if float(self._client.fetch_ticker(symbol)["ask"]) > limit_price:
             return None
-        return Fill(quantity=quote_amount * (1 - self.maker_fee_pct) / limit_price, price=limit_price, cost=quote_amount)
+        fee = self._settings.market(symbol).maker_fee_pct
+        return Fill(quantity=quote_amount * (1 - fee) / limit_price, price=limit_price, cost=quote_amount)
 
     def market_sell(self, symbol: str, quantity: float) -> Fill:
-        price = float(self._client.fetch_ticker(symbol)["bid"])
-        return Fill(quantity=quantity, price=price, cost=quantity * price * (1 - self.fee_pct))
+        price = self.fetch_price(symbol)
+        return Fill(quantity=quantity, price=price, cost=quantity * price * (1 - self._settings.market(symbol).fee_pct))
 
 
 class KrakenLive(KrakenMarket):

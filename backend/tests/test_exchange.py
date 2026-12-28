@@ -1,5 +1,6 @@
 import pytest
 
+from trdr.config import Settings
 from trdr.exchange import KrakenLive, KrakenPaper
 
 
@@ -10,13 +11,13 @@ class FakeCcxt:
 
 @pytest.fixture
 def exchange():
-    instance = KrakenPaper(fee_pct=0.004, maker_fee_pct=0.0025)
+    instance = KrakenPaper(Settings(_env_file=None, fee_pct=0.004, maker_fee_pct=0.0025))
     instance._client = FakeCcxt()
     return instance
 
 
 def test_client_has_no_keys():
-    client = KrakenPaper(fee_pct=0.004, maker_fee_pct=0.0025)._client
+    client = KrakenPaper(Settings(_env_file=None, fee_pct=0.004, maker_fee_pct=0.0025))._client
     assert not client.apiKey and not client.secret
 
 
