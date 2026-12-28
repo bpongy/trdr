@@ -1,0 +1,307 @@
+/* Outil local de signaux (signaux.html) : en plus de styles.css, hors du build de production */
+
+:root {
+  /* Tracés du graphique, dans cet ordre : cours, SMA, bandes de Bollinger, RSI */
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --series-4: #d28e05;
+  }
+}
+
+main.watch {
+  max-width: 1400px;
+}
+
+.hero p {
+  margin: 0;
+}
+
+.hero .hero-price {
+  font-size: 3rem;
+  font-weight: 600;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Bref éclat à chaque nouveau cours (l'élément est recréé quand le prix change) */
+@media (prefers-reduced-motion: no-preference) {
+  .hero-price span {
+    animation: tick 0.6s ease-out;
+  }
+}
+
+@keyframes tick {
+  from {
+    color: var(--series-1);
+  }
+}
+
+.chart {
+  position: relative;
+}
+
+.chart > svg {
+  display: block;
+  touch-action: pan-y;
+}
+
+.chart .grid {
+  stroke: var(--border);
+}
+
+.chart .tick,
+.chart .panel-title,
+.chart .reference-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.chart .panel-title,
+.chart .end-label {
+  font-weight: 600;
+}
+
+.chart .series {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart .reference,
+.chart .crosshair {
+  stroke: var(--muted);
+}
+
+.chart .reference {
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+}
+
+/* Liseré de la couleur du fond : le texte et les marques restent lisibles par-dessus les tracés */
+.chart .reference-label,
+.chart .end-label {
+  paint-order: stroke;
+  stroke: var(--card);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.chart .end-label {
+  fill: var(--text);
+  font-size: 12px;
+}
+
+.chart .end-dot,
+.chart .signal-mark {
+  stroke: var(--card);
+  stroke-width: 2;
+}
+
+.chart .signal-mark {
+  fill: var(--text);
+}
+
+.chart-tip {
+  position: absolute;
+  top: 8px;
+  padding: 8px 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.15);
+  font-size: 0.85rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.chart-tip p {
+  margin: 0;
+}
+
+.chart-tip p:first-child {
+  margin-bottom: 4px;
+  color: var(--muted);
+}
+
+.chart-tip i,
+.legend i {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.legend svg {
+  margin-right: 4px;
+  vertical-align: -2px;
+}
+
+.chart summary {
+  font-size: 0.85rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.chart .values {
+  max-height: 320px;
+  margin-top: 8px;
+  overflow-y: auto;
+}
+
+.board {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.board > .card {
+  margin-bottom: 0;
+}
+
+.sides {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+}
+
+.history h2 {
+  margin-top: 12px;
+}
+
+/* Signaux à droite du graphique, sur toute la hauteur ; le tableau reste sous le graphique */
+@media (min-width: 1000px) {
+  .board {
+    grid-template-columns: minmax(0, 1fr) 360px;
+    grid-template-rows: auto 1fr;
+  }
+
+  .sides {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}
+
+.side {
+  margin-bottom: 0;
+}
+
+.side p {
+  margin: 0 0 12px;
+}
+
+h4 {
+  font-size: 0.9rem;
+  margin: 16px 0 6px;
+}
+
+.checks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.checks li {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.checks small,
+.meter-row small {
+  display: block;
+  color: var(--muted);
+}
+
+/* Position simulée : le cours entre le stop (à gauche) et l'objectif (à droite) */
+.track,
+.meter {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--border);
+}
+
+.track {
+  position: relative;
+  margin: 10px 6px 8px;
+}
+
+.track span {
+  position: absolute;
+}
+
+.track-fill {
+  top: 0;
+  bottom: 0;
+  background: currentColor;
+}
+
+.track-tick {
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+
+.track-dot {
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border: 2px solid var(--card);
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.track-labels {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.meter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.meter {
+  flex: 1 1 140px;
+  overflow: hidden;
+}
+
+.meter span {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--series-1);
+}
+
+.meter-row small {
+  flex-basis: 100%;
+}

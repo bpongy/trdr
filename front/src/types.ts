@@ -118,3 +118,100 @@ export interface Position {
   exit_reason: ExitReason | null;
   pnl: number | null;
 }
+
+// --- Outil local de signaux (python -m trdr.watch), indépendant du robot ---
+
+export interface WatchCandle {
+  time: string;
+  close: number;
+  sma: number | null;
+  band_high: number | null;
+  band_low: number | null;
+  rsi: number | null;
+  buy: boolean; // conditions d'achat réunies à la clôture
+  sell: boolean; // conditions de vente à découvert réunies
+}
+
+/** Conditions d'un sens sur une bougie : valeurs et seuils dans les prix du marché. */
+export interface WatchChecks {
+  trend: boolean;
+  breakout: boolean;
+  momentum: boolean;
+  close: number;
+  sma: number | null;
+  band: number | null;
+  rsi: number | null;
+  rsi_limit: number;
+}
+
+/** Ordre limite en attente (entry_price nul) ou position simulée ouverte. */
+export interface WatchPending {
+  signal_time: string;
+  limit: number;
+  entry_time: string | null;
+  entry_price: number | null;
+  stop_loss: number;
+  take_profit: number;
+  until: string; // ordre : fin de validité ; position : durée maximale
+}
+
+export interface WatchSide {
+  closed: WatchChecks;
+  live: WatchChecks | null; // nul marché fermé
+  pending: WatchPending | null;
+  stats: Stats;
+}
+
+export interface WatchTrade {
+  side: "buy" | "sell";
+  entry_time: string;
+  entry_price: number;
+  exit_time: string;
+  exit_price: number;
+  reason: ExitReason;
+  return_pct: number;
+  model?: boolean; // trade du modèle combiné, suivi à blanc
+}
+
+/** Modèle combiné : prévision de la dernière clôture rapportée au seuil (achat dès 1, vente dès -1). */
+export interface WatchModel {
+  score: number | null;
+  position: { side: "buy" | "sell"; entry_time: string | null; entry_price: number | null; candles_left: number } | null; // entrée nulle : à l'ouverture suivante
+  hold: number; // durée d'une position, en bougies
+  backtest_since: number; // année
+  backtest: Stats;
+  tracked_since: string;
+  tracked: Stats;
+}
+
+export interface WatchRules {
+  timeframe: string;
+  sma_slow: number;
+  rsi_min: number;
+  bb_std: number;
+  entry_offset_pct: number;
+  stop_loss_pct: number;
+  take_profit_pct: number;
+  max_hold_days: number;
+  signal_ttl_hours: number;
+}
+
+export interface WatchMarket {
+  symbol: string;
+  yahoo: string; // symbole Yahoo Finance
+  markets: string[];
+  rules: WatchRules;
+  in_progress: boolean; // la dernière bougie est en cours
+  next_close: string | null;
+  day_ago: number | null; // cours 24 h plus tôt
+  history_since: string;
+  candles: WatchCandle[];
+  sides: { buy: WatchSide; sell: WatchSide };
+  trades: WatchTrade[];
+  model: WatchModel;
+}
+
+export interface WatchQuote {
+  price: number;
+  time: string;
+}

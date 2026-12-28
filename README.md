@@ -55,6 +55,7 @@ backend/
     exchange.py                  cours Kraken, ordres simulés (test) ou réels (réel)
     notifier.py                  notifications Telegram
     news.py                      actualités ETH notées par l'IA (processus séparé)
+    watch.py, model.py, data/    outil local de signaux, hors robot (page signaux.html)
     api/                         API FastAPI et authentification
     models.py, db.py, config.py  tables, base, configuration
     migrations/                  migrations Alembic, appliquées au démarrage de l'API
@@ -125,6 +126,37 @@ Résultats sur EUR/USD (historique Bitstamp 4 h, mèches bornées à 0,5 %, frai
 2021-2023, et la vente à découvert (testée en miroir, non développée) ne dépasse pas l'équilibre. Sans
 frais, l'espérance par trade est proche de zéro. L'aller-retour coûte 0,4 % sur une paire qui varie
 d'environ 1 % par semaine.
+
+## Outil de signaux (local)
+
+Page de consultation indépendante du robot : aucun ordre, aucun compte, aucune base, pas de Kraken.
+
+```bash
+cd backend && python -m trdr.watch    # serveur local, http://127.0.0.1:8010
+cd front && npm run dev               # page : http://localhost:5173/signaux.html
+```
+
+Cours EUR/USD de Yahoo Finance (API publique non officielle, sans clé, marché fermé le week-end). La page
+s'abonne au flux en direct de Yahoo (environ un cours par seconde) ; s'il se tait, elle relit toutes les
+30 secondes le cours de l'API, mis à jour une fois par minute. Elle affiche ce cours, le graphique des bougies de 4 h
+avec SMA 200, bandes de Bollinger et RSI, et pour chaque sens, achat et vente à découvert : les conditions
+du moment, l'ordre ou la position simulés en cours, et le taux de réussite des signaux passés depuis 2010.
+
+L'historique embarqué (`backend/trdr/data/eurusd_4h.csv.gz`, bougies Dukascopy de janvier 2010 à novembre 2026)
+est prolongé par les 2 dernières années de Yahoo : il faudra le compléter avant novembre 2028.
+
+Modèle combiné (`backend/trdr/model.py`) : une régression sur tous les indicateurs, réentraînée chaque 1er janvier
+sur le passé seul, qui prend une position de 21 bougies quand sa prévision est forte. Il est suivi à blanc depuis
+le 28 décembre 2026. Le suivi est recalculé à partir des cours, il n'y a donc rien à laisser tourner, mais changer
+les réglages du modèle l'annule. Backtest 2014-2026 : 51 % de trades gagnants, +0,11 % en moyenne, mais échec du même
+modèle sur AUD/USD : piste à confirmer, pas un avantage établi.
+
+La vente à découvert est la stratégie d'achat appliquée au cours inversé : sa moyenne et sa bande diffèrent
+de quelques dix-millièmes de celles du graphique. Marchés et réglages dans `WATCHED` (`backend/trdr/watch.py`) :
+ordre à 0,2 % de la clôture, stop à 0,8 %, objectif à 2 %, 14 jours au plus. Les résultats
+comptent 1 pip (0,01 %) par aller-retour, sans les frais de portage : avec les frais de Kraken, voir les résultats
+EUR/USD ci-dessus. La page et son
+serveur ne font pas partie du déploiement.
 
 ## API
 
