@@ -55,7 +55,7 @@ backend/
     exchange.py                  cours Kraken, ordres simulés (test) ou réels (réel)
     notifier.py                  notifications Telegram
     news.py                      actualités ETH notées par l'IA (processus séparé)
-    watch.py, model.py, data/    outil local de signaux, hors robot (page signaux.html)
+    watch.py, model.py, dips.py, data/    outil local de signaux, hors robot (page signaux.html)
     api/                         API FastAPI et authentification
     models.py, db.py, config.py  tables, base, configuration
     migrations/                  migrations Alembic, appliquées au démarrage de l'API
@@ -144,6 +144,15 @@ du moment, l'ordre ou la position simulés en cours, et le taux de réussite des
 
 L'historique embarqué (`backend/trdr/data/eurusd_4h.csv.gz`, bougies Dukascopy de janvier 2010 à novembre 2026)
 est prolongé par les 2 dernières années de Yahoo : il faudra le compléter avant novembre 2028.
+
+Nasdaq 100 (`backend/trdr/dips.py`) : cours de l'ETF QQQ, bougies journalières depuis 1999 chez Yahoo, achat seul. Deux
+règles achètent les replis, signal à la clôture et ordre à l'ouverture suivante, sans stop ni objectif :
+
+- **clôture basse** : achat si la clôture est dans les 20 % bas de l'amplitude du jour, vente dès qu'elle repasse la moitié ;
+- **RSI court** : achat si le RSI 3 est sous 30, vente dès que la clôture dépasse sa moyenne 5 jours.
+
+Elles sont suivies à blanc depuis le 28 décembre 2026, comme le modèle ci-dessous : changer leurs réglages annule le
+suivi. La page les compare à l'achat-conservation, qui a rapporté plus sur les trois dernières années.
 
 Modèle combiné (`backend/trdr/model.py`) : une régression sur tous les indicateurs, réentraînée chaque 1er janvier
 sur le passé seul, qui prend une position de 21 bougies quand sa prévision est forte. Il est suivi à blanc depuis

@@ -7,6 +7,8 @@ dans les deux sens : l'achat, et la vente à découvert, qui est la même strat�
 cours inversé (USD/EUR pour EUR/USD). Pour chaque sens : conditions du moment, ordre ou position
 simulés en cours, et taux de réussite des signaux passés depuis 2010. S'y ajoute un modèle qui combine
 tous les indicateurs (model.py), suivi à blanc depuis `TRACKED_SINCE`.
+
+Le Nasdaq 100 a ses propres règles, à l'achat seul et en bougies journalières (dips.py).
 """
 
 import time
@@ -18,7 +20,7 @@ import httpx
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 
-from . import model
+from . import dips, model
 from .backtest import Trade, simulate, stats
 from .config import MarketSettings
 from .db import utcnow
@@ -48,12 +50,15 @@ WATCHED = {
     ),
 }
 
+NASDAQ = "Nasdaq 100"
+MARKETS = [*WATCHED, NASDAQ]
+
 _cache: dict[tuple, tuple[float, pd.DataFrame]] = {}
 _past: dict[str, tuple[datetime, dict]] = {}
 
 
 def fetch(symbol: str, interval: str, span: str, ttl: float) -> pd.DataFrame:
-    """Bougies Yahoo (la dernière ligne est le cours du moment), gardées `ttl` secondes.
+    """Bougies Yahoo (la dernière ligne est le cours du moment), gardées `ttl` secondes. `span` : « max » pour tout l'historique.
 
     Yahoo en panne : la dernière réponse connue sert encore, s'il y en a une.
     """
@@ -61,8 +66,10 @@ def fetch(symbol: str, interval: str, span: str, ttl: float) -> pd.DataFrame:
     hit = _cache.get(key)
     if hit and hit[0] > time.monotonic():
         return hit[1]
+    # range=max ne rend que des bougies mensuelles : tout l'historique se demande par dates
+    period = {"period1": 0, "period2": int(time.time())} if span == "max" else {"range": span}
     try:
-        response = httpx.get(YAHOO_URL.format(symbol=symbol), params={"interval": interval, "range": span}, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        response = httpx.get(YAHOO_URL.format(symbol=symbol), params={"interval": interval, **period}, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
         response.raise_for_status()
         result = response.json()["chart"]["result"][0]
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
@@ -71,7 +78,11 @@ def fetch(symbol: str, interval: str, span: str, ttl: float) -> pd.DataFrame:
         raise HTTPException(502, f"Yahoo Finance ne répond pas ({type(exc).__name__})") from None
     quote = result["indicators"]["quote"][0]
     columns = {name: quote[name] for name in ("open", "high", "low", "close", "volume")}
+    if "adjclose" in result["indicators"]:
+        columns["adj"] = result["indicators"]["adjclose"][0]["adjclose"]  # dividendes réinvestis
     df = pd.DataFrame({"time": pd.to_datetime(result["timestamp"], unit="s", utc=True), **columns}).dropna(subset=["close"])
+    session = result["meta"]["currentTradingPeriod"]["regular"]
+    df.attrs["session"] = tuple(pd.Timestamp(session[edge], unit="s", tz="UTC") for edge in ("start", "end"))
     _cache[key] = (time.monotonic() + ttl, df)
     return df
 
@@ -235,9 +246,9 @@ def market_view(name: str) -> dict:
         for row, low in zip(buy["ind"].tail(CHART_CANDLES).itertuples(), sell["ind"].tail(CHART_CANDLES).itertuples())
     ]
     return {
+        "kind": "breakout",
         "symbol": name,
         "yahoo": watched.yahoo,  # la page s'abonne elle-même au flux en direct de Yahoo
-        "markets": list(WATCHED),
         "rules": cfg.model_dump(include={"timeframe", "sma_slow", "rsi_min", "bb_std", "entry_offset_pct", "stop_loss_pct", "take_profit_pct", "max_hold_days", "signal_ttl_hours"}),
         "in_progress": bool(in_progress),
         "next_close": (recent["time"].iloc[-1] + tf).isoformat() if in_progress else None,
@@ -255,19 +266,22 @@ def create_app() -> FastAPI:
 
     def known(symbol: str | None) -> str:
         if symbol is None:
-            return next(iter(WATCHED))
-        if symbol not in WATCHED:
+            return MARKETS[0]
+        if symbol not in MARKETS:
             raise HTTPException(404, "Marché non suivi")
         return symbol
 
     @app.get("/watch/market")
     def market(symbol: str | None = None) -> dict:
-        return market_view(known(symbol))
+        name = known(symbol)
+        view = dips.market_view(name, fetch(dips.YAHOO, "1d", "max", 60), utcnow()) if name == NASDAQ else market_view(name)
+        return view | {"markets": MARKETS}
 
     @app.get("/watch/quote")
     def quote(symbol: str | None = None) -> dict:
         """Dernier cours connu de Yahoo et son heure (mis à jour environ une fois par minute, figé marché fermé)."""
-        last = fetch(WATCHED[known(symbol)].yahoo, "1m", "1d", 8).iloc[-1]
+        name = known(symbol)
+        last = fetch(dips.YAHOO if name == NASDAQ else WATCHED[name].yahoo, "1m", "1d", 8).iloc[-1]
         return {"price": float(last.close), "time": last.time.isoformat()}
 
     return app

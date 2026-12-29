@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 
 import { api, errorMessage } from "./api";
 import Chart, { type Level } from "./Chart";
-import { date, EXIT_REASON, percent, price, rsi, signedPercent, time } from "./format";
-import type { Stats, WatchChecks, WatchMarket, WatchModel, WatchQuote, WatchRules, WatchSide } from "./types";
+import Dips from "./Dips";
+import { date, percent, price, rsi, signedPercent, time } from "./format";
+import type { DipsMarket, WatchCandle, WatchChecks, WatchMarket, WatchModel, WatchQuote, WatchRules, WatchSide } from "./types";
+import { SIDE_TITLE, TradesTable, WinRate } from "./WatchShared";
 import { streamQuotes } from "./yahoo";
 
 const MARKET_MS = 60_000; // bougies, conditions et simulation
@@ -16,9 +18,9 @@ type SideKey = "buy" | "sell";
 const newest = (next: WatchQuote) => (previous: WatchQuote | null) =>
   previous && new Date(previous.time) > new Date(next.time) ? previous : next;
 
-const SIDES: Record<SideKey, { title: string; trend: string; breakout: string; momentum: string }> = {
-  buy: { title: "Achat", trend: "cours au-dessus de la SMA", breakout: "cours au-dessus de la bande haute", momentum: "RSI au-dessus de" },
-  sell: { title: "Vente à découvert", trend: "cours sous la SMA", breakout: "cours sous la bande basse", momentum: "RSI sous" },
+const SIDES: Record<SideKey, { trend: string; breakout: string; momentum: string }> = {
+  buy: { trend: "cours au-dessus de la SMA", breakout: "cours au-dessus de la bande haute", momentum: "RSI au-dessus de" },
+  sell: { trend: "cours sous la SMA", breakout: "cours sous la bande basse", momentum: "RSI sous" },
 };
 
 /** Seuil de prix et écart du cours à ce seuil. */
@@ -34,22 +36,6 @@ function conditions(key: SideKey, rules: WatchRules) {
   ] as const;
 }
 
-function WinRate({ stats }: { stats: Stats }) {
-  if (stats.count === 0) return <p className="muted">Aucun trade clôturé pour l'instant.</p>;
-  return (
-    <div className="meter-row">
-      <div className="meter" role="img" aria-label={`${percent(stats.win_rate)} de trades gagnants`}>
-        <span style={{ width: `${stats.win_rate * 100}%` }} />
-      </div>
-      <strong>{percent(stats.win_rate)}</strong>
-      <small>
-        {stats.count} trades, résultat moyen {signedPercent(stats.avg_return, 2)}
-        {stats.count < 30 && " · peu de cas"}
-      </small>
-    </div>
-  );
-}
-
 function ModelCard({ model, current }: { model: WatchModel; current: number }) {
   const { position, score } = model;
   const latent = position?.entry_price ? (current / position.entry_price - 1) * (position.side === "sell" ? -1 : 1) : null;
@@ -57,7 +43,7 @@ function ModelCard({ model, current }: { model: WatchModel; current: number }) {
   return (
     <article className="card side">
       <h3>
-        Modèle combiné <span className={`badge${position ? " approved" : ""}`}>{position ? `${SIDES[position.side].title.toLowerCase()} à blanc` : "pas de signal"}</span>
+        Modèle combiné <span className={`badge${position ? " approved" : ""}`}>{position ? `${SIDE_TITLE[position.side].toLowerCase()} à blanc` : "pas de signal"}</span>
       </h3>
       {position ? (
         <p>
@@ -144,7 +130,7 @@ function SideCard({ name, side, rules, current, nextClose, since }: SideProps) {
   return (
     <article className="card side">
       <h3>
-        {SIDES[name].title} <span className={`badge${pending ? " approved" : ""}`}>{badge}</span>
+        {SIDE_TITLE[name]} <span className={`badge${pending ? " approved" : ""}`}>{badge}</span>
       </h3>
       <p>{intent}</p>
 
@@ -186,9 +172,57 @@ function SideCard({ name, side, rules, current, nextClose, since }: SideProps) {
   );
 }
 
+/** Stratégie du robot dans les deux sens, et modèle combiné. */
+function Breakout({ view, candles, current }: { view: WatchMarket; candles: WatchCandle[]; current: number }) {
+  const { rules, sides } = view;
+  const levels: Level[] = (["buy", "sell"] as SideKey[]).flatMap((key) => {
+    const pending = sides[key].pending;
+    const prefix = SIDE_TITLE[key];
+    if (!pending) return [];
+    if (!pending.entry_price) return [{ label: `${prefix} : ordre`, value: pending.limit }];
+    return [
+      { label: `${prefix} : entrée`, value: pending.entry_price },
+      { label: `${prefix} : stop`, value: pending.stop_loss },
+      { label: `${prefix} : objectif`, value: pending.take_profit },
+    ];
+  });
+  const thresholds = [
+    { label: `Achat au-dessus de ${rules.rsi_min}`, value: rules.rsi_min, dy: -4 },
+    { label: `Vente sous ${100 - rules.rsi_min}`, value: 100 - rules.rsi_min, dy: 12 },
+  ];
+
+  return (
+    <>
+      <div className="board">
+        <section className="card">
+          <Chart symbol={view.symbol} candles={candles} inProgress={view.in_progress} timeframe={rules.timeframe} sma={rules.sma_slow} bands={rules.bb_std} sell thresholds={thresholds} levels={levels} />
+        </section>
+
+        <section className="sides">
+          {(["buy", "sell"] as SideKey[]).map((key) => (
+            <SideCard key={key} name={key} side={sides[key]} rules={rules} current={current} nextClose={view.next_close} since={new Date(view.history_since).getUTCFullYear()} />
+          ))}
+          <ModelCard model={view.model} current={current} />
+        </section>
+
+        <TradesTable trades={view.trades} />
+      </div>
+
+      <p className="muted note">
+        Stratégie du robot simulée dans les deux sens depuis {new Date(view.history_since).getUTCFullYear()} (cours Dukascopy, puis Yahoo Finance). Signal à la
+        clôture d'une bougie de {rules.timeframe} ; ordre à {signedPercent(rules.entry_offset_pct, 1).replace("+", "")} du cours de clôture, valable{" "}
+        {rules.signal_ttl_hours} h ; sortie au stop ({signedPercent(-rules.stop_loss_pct, 1)}), à l'objectif ({signedPercent(rules.take_profit_pct, 1)}) ou après{" "}
+        {rules.max_hold_days} jours. Modèle combiné : position tenue{" "}
+        {view.model.hold} bougies, sans stop. Résultats nets d'un coût de 1 pip (0,01 %) par aller-retour, hors frais de portage. Aucun ordre n'est passé : une indication, pas une prédiction.
+      </p>
+    </>
+  );
+}
+
 export default function Watch() {
-  const [symbol, setSymbol] = useState<string | null>(null);
-  const [view, setView] = useState<WatchMarket | null>(null);
+  // Marché gardé dans l'adresse : il survit au rechargement et peut se mettre en favori
+  const [symbol, setSymbol] = useState(() => new URLSearchParams(location.search).get("symbol"));
+  const [view, setView] = useState<WatchMarket | DipsMarket | null>(null);
   const [quote, setQuote] = useState<WatchQuote | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -207,11 +241,11 @@ export default function Watch() {
     }
     const loadQuote = () => load<WatchQuote>("/watch/quote", (value) => setQuote(newest(value)));
     const refresh = () => {
-      load<WatchMarket>("/watch/market", setView);
+      load<WatchMarket | DipsMarket>("/watch/market", setView);
       loadQuote();
     };
     refresh();
-    const timers = [setInterval(() => load<WatchMarket>("/watch/market", setView), MARKET_MS), setInterval(loadQuote, QUOTE_MS)];
+    const timers = [setInterval(() => load<WatchMarket | DipsMarket>("/watch/market", setView), MARKET_MS), setInterval(loadQuote, QUOTE_MS)];
     document.addEventListener("visibilitychange", refresh);
     return () => {
       stopped = true;
@@ -220,7 +254,8 @@ export default function Watch() {
     };
   }, [symbol]);
 
-  const yahoo = view?.yahoo;
+  // QQQ cote aussi avant et après la séance : hors séance, on s'en tient à la clôture
+  const yahoo = view?.kind === "dips" && !view.in_progress ? undefined : view?.yahoo;
   useEffect(() => (yahoo ? streamQuotes(yahoo, (value) => setQuote(newest(value))) : undefined), [yahoo]);
 
   if (!view) {
@@ -231,36 +266,31 @@ export default function Watch() {
     );
   }
 
-  const { rules, sides } = view;
+  const choose = (name: string) => {
+    history.replaceState(null, "", `?${new URLSearchParams({ symbol: name })}`);
+    setQuote(null);
+    setView(null);
+    setSymbol(name);
+  };
+
   const last = view.candles[view.candles.length - 1];
   const current = quote?.price ?? last.close;
   const stale = quote !== null && Date.now() - new Date(quote.time).getTime() > STALE_MS;
-  const change = view.day_ago ? current / view.day_ago - 1 : null;
+  const before = view.kind === "dips" ? view.previous_close : view.day_ago;
+  const change = before ? current / before - 1 : null;
   // La bougie en cours suit le cours du moment.
   const candles = view.in_progress ? [...view.candles.slice(0, -1), { ...last, close: current }] : view.candles;
-
-  const levels: Level[] = (["buy", "sell"] as SideKey[]).flatMap((key) => {
-    const pending = sides[key].pending;
-    const prefix = SIDES[key].title;
-    if (!pending) return [];
-    if (!pending.entry_price) return [{ label: `${prefix} : ordre`, value: pending.limit }];
-    return [
-      { label: `${prefix} : entrée`, value: pending.entry_price },
-      { label: `${prefix} : stop`, value: pending.stop_loss },
-      { label: `${prefix} : objectif`, value: pending.take_profit },
-    ];
-  });
 
   return (
     <main className="watch">
       <header>
         <h1>
-          trdr signaux <span className="muted">{view.symbol} · {rules.timeframe}</span>
+          trdr signaux <span className="muted">{view.symbol} · {view.kind === "dips" ? "1 jour" : view.rules.timeframe}</span>
         </h1>
         {view.markets.length > 1 && (
           <nav className="segmented" aria-label="Marché">
             {view.markets.map((name) => (
-              <button key={name} type="button" aria-pressed={name === view.symbol} onClick={() => { setQuote(null); setSymbol(name); }}>
+              <button key={name} type="button" aria-pressed={name === view.symbol} onClick={() => choose(name)}>
                 {name}
               </button>
             ))}
@@ -275,7 +305,7 @@ export default function Watch() {
           <span key={current}>{price(current)}</span>
         </p>
         <p>
-          {change !== null && <strong className={change < 0 ? "loss" : "gain"}>{signedPercent(change, 2)} sur 24 h</strong>}
+          {change !== null && <strong className={change < 0 ? "loss" : "gain"}>{signedPercent(change, 2)} {view.kind === "dips" ? "sur la séance" : "sur 24 h"}</strong>}
           <span className="muted">
             {quote && (stale ? ` · cours figé depuis le ${date(quote.time)} (marché fermé ?)` : ` · cours de ${new Date(quote.time).toLocaleTimeString("fr-FR")}`)}
             {view.next_close && ` · prochaine clôture de bougie à ${time(view.next_close)}`}
@@ -283,66 +313,7 @@ export default function Watch() {
         </p>
       </section>
 
-      <div className="board">
-        <section className="card">
-          <Chart symbol={view.symbol} candles={candles} inProgress={view.in_progress} rules={rules} levels={levels} />
-        </section>
-
-        <section className="sides">
-          {(["buy", "sell"] as SideKey[]).map((key) => (
-            <SideCard key={key} name={key} side={sides[key]} rules={rules} current={current} nextClose={view.next_close} since={new Date(view.history_since).getUTCFullYear()} />
-          ))}
-          <ModelCard model={view.model} current={current} />
-        </section>
-
-        <section className="history">
-          <h2>Derniers signaux exécutés</h2>
-          {view.trades.length === 0 ? (
-            <p className="muted">Aucun signal sur la période.</p>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Sens</th>
-                    <th>Entrée</th>
-                    <th>Prix</th>
-                    <th>Sortie</th>
-                    <th>Prix</th>
-                    <th>Motif</th>
-                    <th>Résultat</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {view.trades.map((trade) => (
-                    <tr key={`${trade.model} ${trade.side} ${trade.entry_time}`}>
-                      <td>
-                        {SIDES[trade.side].title}
-                        {trade.model && " (modèle)"}
-                      </td>
-                      <td>{date(trade.entry_time)}</td>
-                      <td>{price(trade.entry_price)}</td>
-                      <td>{date(trade.exit_time)}</td>
-                      <td>{price(trade.exit_price)}</td>
-                      <td>{EXIT_REASON[trade.reason] ?? trade.reason}</td>
-                      <td className={trade.return_pct < 0 ? "loss" : "gain"}>{signedPercent(trade.return_pct, 2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-      </div>
-
-      <p className="muted note">
-        Stratégie du robot simulée dans les deux sens depuis {new Date(view.history_since).getUTCFullYear()} (cours Dukascopy, puis Yahoo Finance). Signal à la
-        clôture d'une bougie de {rules.timeframe} ; ordre à {signedPercent(rules.entry_offset_pct, 1).replace("+", "")} du cours de clôture, valable{" "}
-        {rules.signal_ttl_hours} h ; sortie au stop ({signedPercent(-rules.stop_loss_pct, 1)}), à l'objectif ({signedPercent(rules.take_profit_pct, 1)}) ou après{" "}
-        {rules.max_hold_days} jours. Modèle combiné : position tenue{" "}
-        {view.model.hold} bougies, sans stop. Résultats nets d'un coût de 1 pip (0,01 %) par aller-retour, hors frais de portage. Aucun ordre n'est passé : une indication, pas une prédiction.
-      </p>
+      {view.kind === "dips" ? <Dips view={view} candles={candles} current={current} /> : <Breakout view={view} candles={candles} current={current} />}
     </main>
   );
 }

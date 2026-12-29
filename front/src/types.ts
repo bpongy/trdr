@@ -168,8 +168,9 @@ export interface WatchTrade {
   entry_price: number;
   exit_time: string;
   exit_price: number;
-  reason: ExitReason;
+  reason: ExitReason | "signal";
   return_pct: number;
+  rule?: string; // règle du Nasdaq
   model?: boolean; // trade du modèle combiné, suivi à blanc
 }
 
@@ -197,6 +198,7 @@ export interface WatchRules {
 }
 
 export interface WatchMarket {
+  kind: "breakout";
   symbol: string;
   yahoo: string; // symbole Yahoo Finance
   markets: string[];
@@ -209,6 +211,49 @@ export interface WatchMarket {
   sides: { buy: WatchSide; sell: WatchSide };
   trades: WatchTrade[];
   model: WatchModel;
+}
+
+/** Rendement annuel et perte maximale, capital réinvesti. */
+export interface DipsPerformance {
+  annual: number;
+  max_loss: number;
+}
+
+export interface DipsPeriods {
+  all: DipsPerformance; // tout l'historique
+  recent: DipsPerformance; // `recent_years` dernières années
+}
+
+/** Règle d'achat des replis : conditions sur la dernière bougie, en cours ou clôturée. */
+export interface DipsRule {
+  key: "close_low" | "rsi";
+  title: string;
+  enter: boolean;
+  leave: boolean;
+  position: { entry_time: string; entry_price: number } | null;
+  order: "buy" | "sell" | null; // à exécuter à la prochaine ouverture
+  backtest: Stats;
+  tracked: Stats;
+  performance: DipsPeriods;
+}
+
+export interface DipsMarket {
+  kind: "dips";
+  symbol: string;
+  yahoo: string;
+  markets: string[];
+  in_progress: boolean;
+  next_close: string | null;
+  previous_close: number;
+  history_since: string;
+  tracked_since: string;
+  recent_years: number;
+  settings: { rsi_max: number; sma: number; close_low: number; close_high: number; cost: number };
+  now: { place: number | null; rsi: number; sma: number; close: number }; // place : clôture dans l'amplitude du jour, de 0 à 1
+  candles: WatchCandle[];
+  rules: DipsRule[];
+  hold: DipsPeriods; // achat-conservation
+  trades: WatchTrade[];
 }
 
 export interface WatchQuote {
