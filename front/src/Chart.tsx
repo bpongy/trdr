@@ -1,23 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import { date, price as formatPrice, rsi as formatRsi } from "./format";
-import type { WatchCandle } from "./types";
-
-/** Niveau de prix à repérer : ordre limite, entrée, stop, objectif. */
-export interface Level {
-  label: string;
-  value: number;
-}
+import type { ChartCandle, Level, Market } from "./types";
 
 interface Props {
-  symbol: string;
-  candles: WatchCandle[]; // la dernière au cours du moment si `inProgress`
-  inProgress: boolean;
+  name: string;
   timeframe: string;
-  sma: number; // période de la moyenne mobile
-  bands: number | null; // écarts-types des bandes de Bollinger, nul sans bandes
-  sell: boolean; // le marché a aussi des signaux de vente à découvert
-  thresholds: { label: string; value: number; dy: number }[]; // seuils du RSI
+  config: Market["chart"];
+  candles: ChartCandle[]; // la dernière au cours du moment si `inProgress`
+  inProgress: boolean;
   levels: Level[];
 }
 
@@ -31,17 +22,17 @@ const LEFT = 8;
 const RIGHT = 72;
 const HEIGHT = TOP + PRICE_H + GAP + RSI_H + BOTTOM;
 
-type PriceKey = "close" | "sma" | "band_high" | "band_low";
+type PriceKey = "close" | "sma" | "band";
 const COLORS: Record<PriceKey | "rsi", string> = {
   close: "var(--series-1)",
   sma: "var(--series-2)",
-  band_high: "var(--series-3)",
-  band_low: "var(--series-3)",
+  band: "var(--series-3)",
   rsi: "var(--series-4)",
 };
-const PRICE_KEYS: PriceKey[] = ["band_high", "band_low", "sma", "close"]; // le cours par-dessus
+const PRICE_KEYS: PriceKey[] = ["band", "sma", "close"]; // le cours par-dessus
+const BUY_MARK = "M0,-6L5.5,4.5L-5.5,4.5Z"; // signal d'achat à la clôture : triangle vers le haut
 
-const day = (iso: string) => new Date(iso).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
+const day = (ms: number) => new Date(ms).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
 
 /** Graduations rondes (1, 2 ou 5 × 10ⁿ) entre `min` et `max`. */
 function roundTicks(min: number, max: number, count: number): number[] {
@@ -64,10 +55,7 @@ function path(points: (readonly [number, number] | null)[]): string {
   return d;
 }
 
-/** Signal à la clôture : triangle vers le haut pour un achat, vers le bas pour une vente à découvert. */
-const mark = (sell: boolean) => (sell ? "M0,6L5.5,-4.5L-5.5,-4.5Z" : "M0,-6L5.5,4.5L-5.5,4.5Z");
-
-export default function Chart({ symbol, candles, inProgress, timeframe, sma, bands, sell, thresholds, levels }: Props) {
+export default function Chart({ name, timeframe, config, candles, inProgress, levels }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
@@ -83,11 +71,11 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
   const x = (i: number) => LEFT + (n > 1 ? (i / (n - 1)) * plotW : plotW);
   const names: Record<PriceKey | "rsi", string> = {
     close: "Cours (clôtures)",
-    sma: `SMA ${sma}`,
-    band_high: "Bande de Bollinger haute",
-    band_low: "Bande de Bollinger basse",
+    sma: `SMA ${config.sma}`,
+    band: "Bande de Bollinger haute",
     rsi: "RSI",
   };
+  const shown: PriceKey[] = config.band === null ? ["close", "sma"] : ["close", "band", "sma"];
 
   // Échelle des prix : les séries, plus les niveaux proches. Un niveau lointain écraserait le tracé :
   // il est signalé au bord, flèche à l'appui.
@@ -113,6 +101,7 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
   const final = (i: number) => !inProgress || i < n - 1; // bougie clôturée : son signal est acquis
   const focused = hover === null ? null : candles[hover];
   const move = (delta: number) => setHover((i) => Math.min(Math.max((i ?? n - 1) + delta, 0), n - 1));
+  const threshold = config.rsiThreshold;
   // Une graduation s'efface devant la dernière valeur du tracé, écrite au même endroit de la marge.
   const yLast = y(last.close);
   const yLastRsi = last.rsi === null ? null : yRsi(last.rsi);
@@ -124,7 +113,7 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
       className="chart"
       tabIndex={0}
       role="group"
-      aria-label={`Cours ${symbol}, SMA ${sma}${bands === null ? "" : ", bandes de Bollinger"} et RSI sur ${n} bougies de ${timeframe}. Flèches gauche et droite pour lire les valeurs, tableau des valeurs sous le graphique.`}
+      aria-label={`Cours ${name}, ${shown.slice(1).map((key) => names[key]).join(", ")} et RSI sur ${n} bougies de ${timeframe}. Flèches gauche et droite pour lire les valeurs, tableau des valeurs sous le graphique.`}
       onKeyDown={(e) => {
         if (e.key === "ArrowLeft") move(-1);
         else if (e.key === "ArrowRight") move(1);
@@ -180,15 +169,11 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
           ))}
           <path className="series" stroke={COLORS.rsi} d={path(candles.map((c, i) => (c.rsi === null ? null : [x(i), yRsi(c.rsi)])))} />
 
-          {/* Seuils et niveaux : tirets, couleur de texte secondaire, nom et valeur au bout */}
-          {thresholds.map((threshold) => (
-            <g key={threshold.value}>
-              <line className="reference" x1={LEFT} x2={LEFT + plotW} y1={yRsi(threshold.value)} y2={yRsi(threshold.value)} />
-              <text className="reference-label" x={LEFT + 6} y={yRsi(threshold.value) + threshold.dy}>
-                {threshold.label}
-              </text>
-            </g>
-          ))}
+          {/* Seuil et niveaux : tirets, couleur de texte secondaire, nom et valeur au bout */}
+          <line className="reference" x1={LEFT} x2={LEFT + plotW} y1={yRsi(threshold.value)} y2={yRsi(threshold.value)} />
+          <text className="reference-label" x={LEFT + 6} y={yRsi(threshold.value) + threshold.dy}>
+            {threshold.label}
+          </text>
           {levels.map((level) => {
             const inside = level.value >= lo && level.value <= hi;
             const at = inside ? y(level.value) : level.value > hi ? TOP + 14 : TOP + PRICE_H - 2;
@@ -205,9 +190,7 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
 
           {/* Signaux à la clôture des bougies */}
           {candles.map(
-            (c, i) =>
-              final(i) &&
-              (c.buy || c.sell) && <path key={c.time} className="signal-mark" transform={`translate(${x(i).toFixed(1)},${y(c.close).toFixed(1)})`} d={mark(c.sell)} />,
+            (c, i) => final(i) && c.buy && <path key={c.time} className="signal-mark" transform={`translate(${x(i).toFixed(1)},${y(c.close).toFixed(1)})`} d={BUY_MARK} />,
           )}
 
           {/* Dernière valeur de chaque tracé, dans la marge */}
@@ -238,7 +221,7 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
       {hover !== null && focused && (
         <div className="chart-tip" style={x(hover) > width / 2 ? { right: width - x(hover) + 12 } : { left: x(hover) + 12 }}>
           <p>{final(hover) ? `Bougie du ${date(focused.time)}` : "Bougie en cours"}</p>
-          {(bands === null ? (["close", "sma"] as PriceKey[]) : (["close", "band_high", "sma", "band_low"] as PriceKey[])).map((key) => (
+          {shown.map((key) => (
             <p key={key}>
               <i style={{ background: COLORS[key] }} />
               <strong>{focused[key] === null ? "–" : formatPrice(focused[key] as number)}</strong> {names[key]}
@@ -249,37 +232,27 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
             <strong>{focused.rsi === null ? "–" : formatRsi(focused.rsi)}</strong> RSI
           </p>
           {final(hover) && focused.buy && <p>▲ Signal d'achat</p>}
-          {final(hover) && focused.sell && <p>▼ Signal de vente à découvert</p>}
         </div>
       )}
 
       <ul className="legend">
-        <li>
-          <i style={{ background: COLORS.close }} />
-          {names.close}
-        </li>
-        <li>
-          <i style={{ background: COLORS.sma }} />
-          {names.sma}
-        </li>
-        {bands !== null && (
-          <li>
-            <i style={{ background: COLORS.band_high }} />
-            Bandes de Bollinger ({bands} écart-type)
+        {shown.map((key) => (
+          <li key={key}>
+            <i style={{ background: COLORS[key] }} />
+            {names[key]}
+            {key === "band" && ` (${config.band} écart-type)`}
           </li>
-        )}
+        ))}
         <li>
           <i style={{ background: COLORS.rsi }} />
           RSI
         </li>
-        {(sell ? [false, true] : [false]).map((down) => (
-          <li key={String(down)}>
-            <svg width="14" height="14" aria-hidden="true">
-              <path className="signal-mark" transform="translate(7,7)" d={mark(down)} />
-            </svg>
-            {down ? "Signal de vente à découvert" : "Signal d'achat"}
-          </li>
-        ))}
+        <li>
+          <svg width="14" height="14" aria-hidden="true">
+            <path className="signal-mark" transform="translate(7,7)" d={BUY_MARK} />
+          </svg>
+          Signal d'achat
+        </li>
       </ul>
 
       <details>
@@ -289,10 +262,9 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
             <thead>
               <tr>
                 <th>Bougie</th>
-                <th>Clôture</th>
-                {bands !== null && <th>Bande haute</th>}
-                <th>SMA {sma}</th>
-                {bands !== null && <th>Bande basse</th>}
+                {shown.map((key) => (
+                  <th key={key}>{key === "close" ? "Clôture" : names[key]}</th>
+                ))}
                 <th>RSI</th>
                 <th>Signal</th>
               </tr>
@@ -302,12 +274,11 @@ export default function Chart({ symbol, candles, inProgress, timeframe, sma, ban
                 .map((c, i) => (
                   <tr key={c.time}>
                     <td>{final(i) ? date(c.time) : `${date(c.time)} (en cours)`}</td>
-                    <td>{formatPrice(c.close)}</td>
-                    {bands !== null && <td>{c.band_high === null ? "–" : formatPrice(c.band_high)}</td>}
-                    <td>{c.sma === null ? "–" : formatPrice(c.sma)}</td>
-                    {bands !== null && <td>{c.band_low === null ? "–" : formatPrice(c.band_low)}</td>}
+                    {shown.map((key) => (
+                      <td key={key}>{c[key] === null ? "–" : formatPrice(c[key] as number)}</td>
+                    ))}
                     <td>{c.rsi === null ? "–" : formatRsi(c.rsi)}</td>
-                    <td>{final(i) && (c.buy ? "achat" : c.sell ? "vente à découvert" : "")}</td>
+                    <td>{final(i) && c.buy && "achat"}</td>
                   </tr>
                 ))
                 .reverse()}

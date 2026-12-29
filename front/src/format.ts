@@ -1,45 +1,22 @@
-const number = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const french = (options: Intl.NumberFormatOptions) => new Intl.NumberFormat("fr-FR", options);
 const dateTime = new Intl.DateTimeFormat("fr-FR", { dateStyle: "short", timeStyle: "short" });
+const oneDecimal = french({ minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const twoDecimals = french({ minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const wholePercent = french({ style: "percent", maximumFractionDigits: 0 });
 
-/** Cours avec 6 chiffres significatifs et 2 décimales au moins : 2 950,12 (ETH/USDT), 1,06811 (EUR/USD). */
-export function price(n: number): string {
-  const decimals = n > 0 ? Math.min(Math.max(5 - Math.floor(Math.log10(n)), 2), 8) : 2;
-  return n.toLocaleString("fr-FR", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
-}
-
-/** Devise de cotation d'un marché, celle des montants et des résultats : « EUR/USD » -> « USD ». */
-export const quote = (symbol: string) => symbol.split("/")[1] ?? "";
-export const money = (n: number, currency: string) => `${number.format(n)} ${currency}`;
-export const signedMoney = (n: number, currency: string) => `${n > 0 ? "+" : ""}${money(n, currency)}`;
-export const quantity = (n: number) => new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 5 }).format(n);
-export const rsi = (n: number) => new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(n);
-export const date = (iso: string) => dateTime.format(new Date(iso));
-export const time = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
-export const percent = (n: number) => new Intl.NumberFormat("fr-FR", { style: "percent", maximumFractionDigits: 0 }).format(n);
+export const price = (n: number) => twoDecimals.format(n);
+export const rsi = (n: number) => oneDecimal.format(n);
+export const percent = (n: number) => wholePercent.format(n);
 export const signedPercent = (n: number, digits = 1) =>
-  new Intl.NumberFormat("fr-FR", { style: "percent", minimumFractionDigits: digits, maximumFractionDigits: digits, signDisplay: "exceptZero" }).format(n);
-
-/** Temps restant avant une échéance, par exemple « 3 h 05 » ou « 12 min ». */
-export function remaining(until: number): string {
-  const minutes = Math.ceil((until - Date.now()) / 60_000);
-  if (minutes <= 0) return "expiré";
-  const hours = Math.floor(minutes / 60);
-  return hours ? `${hours} h ${String(minutes % 60).padStart(2, "0")}` : `${minutes} min`;
+  french({ style: "percent", minimumFractionDigits: digits, maximumFractionDigits: digits, signDisplay: "exceptZero" }).format(n);
+export const date = (ms: number) => dateTime.format(ms);
+export const day = (ms: number) => new Date(ms).toLocaleDateString("fr-FR");
+/** Ancienneté : « il y a 12 min », « il y a 3 h », puis la date. */
+export function ago(ms: number): string {
+  const minutes = Math.max(Math.round((Date.now() - ms) / 60_000), 0);
+  if (minutes < 60) return `il y a ${minutes} min`;
+  if (minutes < 24 * 60) return `il y a ${Math.round(minutes / 60)} h`;
+  return day(ms);
 }
 
-export const SIGNAL_STATUS: Record<string, string> = {
-  pending: "à valider",
-  approved: "ordre limite en attente",
-  executing: "achat en cours",
-  executed: "exécuté",
-  rejected: "ignoré",
-  expired: "expiré",
-  failed: "échec",
-};
-
-export const EXIT_REASON: Record<string, string> = {
-  stop_loss: "stop-loss",
-  take_profit: "take-profit",
-  time_stop: "durée max",
-  manual: "manuel",
-};
+export const time = (ms: number) => new Date(ms).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
