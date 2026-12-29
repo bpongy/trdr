@@ -19,6 +19,7 @@ export interface Feed {
   candles: Candle[]; // la dernière est en cours si `closesAt` est dans l'avenir
   quote: Quote;
   closesAt: number; // clôture de la dernière bougie
+  intraday?: Quote[]; // cours plus fins que les bougies, pour la vue d'une semaine
 }
 
 export interface NewsItem {
@@ -83,6 +84,8 @@ export interface MarketView {
   rules: RuleView[];
   hold: Periods; // achat-conservation
   since: number; // début de l'historique
+  /** Vue d'une semaine plus fine que les bougies, quand celles-ci sont trop espacées pour la dessiner. */
+  week?: { timeframe: string; candles: ChartCandle[]; note: string };
 }
 
 export interface Market {

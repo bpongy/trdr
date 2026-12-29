@@ -5,7 +5,8 @@ import { eth } from "./eth";
 import { ago, date, day, percent, price, signedPercent, time } from "./format";
 import { RECENT_YEARS } from "./indicators";
 import { nasdaq } from "./nasdaq";
-import type { Feed, Market, MarketView, NewsItem, Periods, Quote, RuleView, Trade } from "./types";
+import { tone } from "./sentiment";
+import type { ChartCandle, Feed, Market, MarketView, NewsItem, Periods, Quote, RuleView, Trade } from "./types";
 
 const MARKETS = [nasdaq, eth];
 const REFRESH_MS = 60_000; // bougies, et cours de secours quand le flux en direct se tait
@@ -67,6 +68,17 @@ function SignalCard({ market, view, current }: { market: Market; view: MarketVie
   );
 }
 
+/** Pastilles du ton d'un titre : vertes s'il est plutôt bon pour le marché, rouges sinon, de 1 à 3 selon la force. */
+function Tone({ title }: { title: string }) {
+  const value = tone(title);
+  const strength = ["", "", ", net", ", fort"][Math.abs(value)];
+  return (
+    <span role="img" aria-label={value === 0 ? "Neutre" : `Plutôt ${value > 0 ? "bon" : "mauvais"} pour le marché${strength}`}>
+      {value === 0 ? "⚪" : (value > 0 ? "🟢" : "🔴").repeat(Math.abs(value))}
+    </span>
+  );
+}
+
 function News({ title, load }: NonNullable<Market["news"]>) {
   const [items, setItems] = useState<NewsItem[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -85,9 +97,11 @@ function News({ title, load }: NonNullable<Market["news"]>) {
     };
     refresh();
     const timer = setInterval(refresh, NEWS_MS);
+    document.addEventListener("visibilitychange", refresh); // page ouverte en arrière-plan : chargée dès qu'on y revient
     return () => {
       stopped = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
   }, [load]);
 
@@ -98,10 +112,14 @@ function News({ title, load }: NonNullable<Market["news"]>) {
       {items?.length === 0 && <p className="muted">Aucun titre récent.</p>}
       {items && items.length > 0 && (
         <>
-          <p className="muted">Pour comprendre un mouvement avant d'acheter. Les règles n'en tiennent pas compte.</p>
+          <p className="muted">
+            Pour comprendre un mouvement avant d'acheter. 🟢 plutôt bon pour le marché, 🔴 plutôt mauvais, jusqu'à trois si le titre est fort, ⚪ neutre. Estimé
+            d'après les mots du titre, sans IA : à lire comme un indice.
+          </p>
           <ul className="news">
             {items.map((item) => (
               <li key={item.link}>
+                <Tone title={item.title} />{" "}
                 <a href={item.link} target="_blank" rel="noopener noreferrer" lang="en">
                   {item.title}
                 </a>
@@ -216,6 +234,8 @@ export default function App() {
   const current = quote?.price ?? last?.close ?? 0;
   const stale = quote !== null && Date.now() - quote.time > STALE_MS;
   const change = view ? current / view.before - 1 : 0;
+  // La bougie en cours suit le cours du moment
+  const follow = (candles: ChartCandle[]) => (view?.inProgress ? [...candles.slice(0, -1), { ...candles[candles.length - 1], close: current }] : candles);
 
   return (
     <main>
@@ -265,7 +285,8 @@ export default function App() {
                 name={market.name}
                 timeframe={market.timeframe}
                 config={market.chart}
-                candles={view.inProgress ? [...view.candles.slice(0, -1), { ...last, close: current }] : view.candles} // la bougie en cours suit le cours du moment
+                candles={follow(view.candles)}
+                week={view.week && { ...view.week, candles: follow(view.week.candles) }}
                 inProgress={view.inProgress}
                 levels={view.levels}
               />

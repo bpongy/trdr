@@ -2,7 +2,7 @@ import type { Candle, Feed, NewsItem, Quote } from "./types";
 
 const RETRY_MS = 5_000;
 
-async function getJson(url: string, source: string) {
+async function get(url: string, source: string): Promise<Response> {
   let response: Response;
   try {
     response = await fetch(url);
@@ -10,8 +10,10 @@ async function getJson(url: string, source: string) {
     throw new Error(`${source} est injoignable`);
   }
   if (!response.ok) throw new Error(`${source} ne répond pas (erreur ${response.status})`);
-  return response.json();
+  return response;
 }
+
+const getJson = async (url: string, source: string) => (await get(url, source)).json();
 
 /** Flux de cours en direct, reconnecté en cas de coupure. Renvoie la fonction d'arrêt. */
 function stream(url: string, hello: string | null, read: (data: string) => Quote | null, onQuote: (quote: Quote) => void): () => void {
@@ -66,6 +68,27 @@ export async function yahooNews(query: string, count: number): Promise<NewsItem[
     .filter((item) => item.link.startsWith("https://")) // le lien vient de l'extérieur : rien d'autre qu'une adresse web
     .map(({ title, publisher, link, providerPublishTime }) => ({ title, publisher, link, time: providerPublishTime * 1000 }))
     .sort((a, b) => b.time - a.time);
+}
+
+/** Cours des cinq dernières séances, un par demi-heure, à l'heure d'ouverture de la demi-heure. */
+export async function yahooIntraday(symbol: string): Promise<Quote[]> {
+  const data = await getJson(`/yahoo/v8/finance/chart/${symbol}?interval=30m&range=5d`, "Yahoo Finance");
+  const { timestamp, indicators } = data.chart.result[0];
+  const closes: (number | null)[] = indicators.quote[0].close;
+  return closes.flatMap((price, i) => (price === null ? [] : [{ price, time: timestamp[i] * 1000 }]));
+}
+
+// --- Flux RSS publics : lus directement, quand le site accepte les appels venant d'un navigateur ---
+
+/** Derniers titres d'un flux RSS, du plus récent au plus ancien. */
+export async function rssNews(url: string, publisher: string, count: number): Promise<NewsItem[]> {
+  const feed = new DOMParser().parseFromString(await (await get(url, publisher)).text(), "text/xml");
+  const text = (item: Element, tag: string) => item.querySelector(tag)?.textContent?.trim() ?? "";
+  return [...feed.querySelectorAll("item")]
+    .map((item) => ({ title: text(item, "title"), publisher, link: text(item, "link"), time: Date.parse(text(item, "pubDate")) }))
+    .filter((item) => item.title && item.time && item.link.startsWith("https://")) // même garde que pour Yahoo
+    .sort((a, b) => b.time - a.time)
+    .slice(0, count);
 }
 
 /** Message du flux Yahoo : protobuf en base64, champs 1 (symbole), 2 (prix, float) et 3 (heure en ms, zigzag). */

@@ -1,7 +1,7 @@
-import { yahooDaily, yahooNews, yahooStream } from "./feeds";
+import { rssNews, yahooDaily, yahooIntraday, yahooNews, yahooStream } from "./feeds";
 import { percent, price, rsi as formatRsi } from "./format";
 import { holdGrowth, periods, rsi, ruleGrowth, sma } from "./indicators";
-import type { Candle, Feed, Market, MarketView, RuleView, Trade } from "./types";
+import type { Candle, ChartCandle, Feed, Market, MarketView, NewsItem, Quote, RuleView, Trade } from "./types";
 
 /*
  * Achat des replis sur le Nasdaq 100 (ETF QQQ, bougies journalières), sans stop ni objectif.
@@ -16,7 +16,13 @@ const SMA_EXIT = 5;
 const CLOSE_LOW = 0.2; // place de la clôture dans l'amplitude du jour, de 0 (plus bas) à 1 (plus haut)
 const CLOSE_HIGH = 0.5;
 const CHART_CANDLES = 150;
-const NEWS_COUNT = 8;
+const DAY_MS = 86_400_000;
+const WEEK_CONTEXT = 250; // séances relues avant chaque point de la vue d'une semaine : les plus anciennes ne pèsent plus sur le RSI
+const NEWS_COUNT = 6; // par source
+const NEWS_FEEDS = [
+  ["CNBC", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"], // à la une
+  ["Wall Street Journal", "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain"], // rubrique marchés
+];
 
 interface Rule {
   title: string;
@@ -83,7 +89,38 @@ export function rules(candles: Candle[]): Rule[] {
   ];
 }
 
-function view({ candles, closesAt }: Feed, now: number): MarketView {
+/**
+ * Vue d'une semaine : un point par demi-heure. Les règles décident à la clôture : la moyenne et le RSI d'un point
+ * sont ceux que la séance aurait si elle se terminait à ce cours.
+ */
+function week(candles: Candle[], intraday: Quote[], buy: boolean[]): ChartCandle[] {
+  const adjusted = candles.map((candle) => candle.adjusted);
+  const last = (values: number[]) => values[values.length - 1];
+  let at = 0;
+  // Bougie journalière de la séance de chaque point (au-delà de la dernière si la séance n'en a pas encore)
+  const days = intraday.map(({ time }) => {
+    while (at < candles.length && candles[at].time + DAY_MS <= time) at++;
+    return at;
+  });
+  return intraday.map(({ time, price }, i) => {
+    const day = days[i];
+    const known = day < candles.length;
+    const end = days[i + 1] !== day; // dernier point de sa séance : il porte la clôture officielle et le signal du jour
+    const close = end && known ? candles[day].close : price;
+    const factor = known ? candles[day].adjusted / candles[day].close : 1; // dividendes, comme pour les bougies
+    const closes = [...adjusted.slice(Math.max(day - WEEK_CONTEXT, 0), day), close * factor];
+    return {
+      time,
+      close,
+      sma: last(sma(closes, SMA_EXIT)) / factor,
+      band: null,
+      rsi: last(rsi(closes, RSI_PERIOD)),
+      buy: end && (buy[day] ?? false),
+    };
+  });
+}
+
+function view({ candles, closesAt, intraday }: Feed, now: number): MarketView {
   const inProgress = now < closesAt;
   const last = candles.length - 1;
   const all = rules(candles);
@@ -105,6 +142,7 @@ function view({ candles, closesAt }: Feed, now: number): MarketView {
   const adjusted = candles.map((candle) => candle.adjusted);
   const mean = sma(adjusted, SMA_EXIT);
   const strength = rsi(adjusted, RSI_PERIOD);
+  const buy = candles.map((_, i) => all.some((rule) => rule.enter[i]));
   return {
     inProgress,
     before: candles[last - 1].close,
@@ -115,14 +153,32 @@ function view({ candles, closesAt }: Feed, now: number): MarketView {
         sma: (mean[i] * candle.close) / candle.adjusted, // ramenée au cours affiché
         band: null,
         rsi: strength[i],
-        buy: all.some((rule) => rule.enter[i]),
+        buy: buy[i],
       }))
       .slice(-CHART_CANDLES),
+    week: intraday?.length
+      ? {
+          timeframe: "30 min",
+          candles: week(candles, intraday, buy),
+          note: "Un cours toutes les 30 minutes sur les cinq dernières séances. La moyenne et le RSI sont calculés comme si la séance se terminait à ce cours : les règles ne décident qu'à la clôture.",
+        }
+      : undefined,
     levels: views.flatMap(({ title, entry }) => (entry ? [{ label: `${title} : entrée`, value: entry.price }] : [])),
     rules: views,
     hold: periods(candles, holdGrowth(candles), start),
     since: start,
   };
+}
+
+/** Titres de toutes les sources, du plus récent au plus ancien. Une source en panne ne prive pas des autres. */
+async function news(): Promise<NewsItem[]> {
+  const sources = await Promise.allSettled([
+    yahooNews("^NDX", NEWS_COUNT),
+    ...NEWS_FEEDS.map(([publisher, url]) => rssNews(url, publisher, NEWS_COUNT)),
+  ]);
+  const failed = sources.find((source) => source.status === "rejected");
+  if (failed && sources.every((source) => source.status === "rejected")) throw failed.reason;
+  return sources.flatMap((source) => (source.status === "fulfilled" ? source.value : [])).sort((a, b) => b.time - a.time);
 }
 
 export const nasdaq: Market = {
@@ -134,9 +190,13 @@ export const nasdaq: Market = {
   note:
     "Cours de l'ETF QQQ, qui suit le Nasdaq 100 (Yahoo Finance). Signal à la clôture de la séance, achat ou vente à l'ouverture suivante, sans stop ni objectif. " +
     "Résultats dividendes compris, nets d'un coût de 0,02 % par aller-retour.",
-  load: () => yahooDaily(YAHOO),
+  // Sans les cours à 30 minutes, la page marche quand même : la vue d'une semaine retombe sur les bougies journalières
+  load: async () => {
+    const [daily, intraday] = await Promise.all([yahooDaily(YAHOO), yahooIntraday(YAHOO).catch(() => undefined)]);
+    return { ...daily, intraday };
+  },
   stream: (onQuote) => yahooStream(YAHOO, onQuote),
   sessionOnly: true,
   view,
-  news: { title: "Actualités du Nasdaq", load: () => yahooNews("^NDX", NEWS_COUNT) },
+  news: { title: "Actualités du Nasdaq", load: news },
 };

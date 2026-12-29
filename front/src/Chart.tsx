@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import { date, price as formatPrice, rsi as formatRsi } from "./format";
-import type { ChartCandle, Level, Market } from "./types";
+import type { ChartCandle, Level, Market, MarketView } from "./types";
 
 interface Props {
   name: string;
   timeframe: string;
   config: Market["chart"];
   candles: ChartCandle[]; // la dernière au cours du moment si `inProgress`
+  week: MarketView["week"];
   inProgress: boolean;
   levels: Level[];
 }
@@ -32,6 +33,14 @@ const COLORS: Record<PriceKey | "rsi", string> = {
 const PRICE_KEYS: PriceKey[] = ["band", "sma", "close"]; // le cours par-dessus
 const BUY_MARK = "M0,-6L5.5,4.5L-5.5,4.5Z"; // signal d'achat à la clôture : triangle vers le haut
 
+const DAY_MS = 86_400_000;
+
+/** Durée couverte par des bougies, en mots : « 7 mois », « 25 jours ». */
+function duration(candles: ChartCandle[]): string {
+  const days = (candles[candles.length - 1].time - candles[0].time) / DAY_MS;
+  return days > 60 ? `${Math.round(days / 30)} mois` : `${Math.round(days)} jours`;
+}
+
 const day = (ms: number) => new Date(ms).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
 
 /** Graduations rondes (1, 2 ou 5 × 10ⁿ) entre `min` et `max`. */
@@ -55,10 +64,13 @@ function path(points: (readonly [number, number] | null)[]): string {
   return d;
 }
 
-export default function Chart({ name, timeframe, config, candles, inProgress, levels }: Props) {
+export default function Chart({ name, timeframe, config, candles: all, week, inProgress, levels }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
+  const [zoom, setZoom] = useState(true); // dernière semaine, ou toutes les bougies reçues
+  const detail = zoom ? week : undefined; // vue d'une semaine propre au marché
+  const candles = detail ? detail.candles : zoom ? all.filter((c) => c.time > all[all.length - 1].time - 7 * DAY_MS) : all;
 
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
@@ -113,7 +125,7 @@ export default function Chart({ name, timeframe, config, candles, inProgress, le
       className="chart"
       tabIndex={0}
       role="group"
-      aria-label={`Cours ${name}, ${shown.slice(1).map((key) => names[key]).join(", ")} et RSI sur ${n} bougies de ${timeframe}. Flèches gauche et droite pour lire les valeurs, tableau des valeurs sous le graphique.`}
+      aria-label={`Cours ${name}, ${shown.slice(1).map((key) => names[key]).join(", ")} et RSI sur ${n} bougies de ${detail?.timeframe ?? timeframe}. Flèches gauche et droite pour lire les valeurs, tableau des valeurs sous le graphique.`}
       onKeyDown={(e) => {
         if (e.key === "ArrowLeft") move(-1);
         else if (e.key === "ArrowRight") move(1);
@@ -123,6 +135,21 @@ export default function Chart({ name, timeframe, config, candles, inProgress, le
       }}
       onBlur={() => setHover(null)}
     >
+      <nav className="segmented" aria-label="Période du graphique">
+        {[true, false].map((value) => (
+          <button
+            key={String(value)}
+            type="button"
+            aria-pressed={zoom === value}
+            onClick={() => {
+              setZoom(value);
+              setHover(null);
+            }}
+          >
+            {value ? "1 semaine" : duration(all)}
+          </button>
+        ))}
+      </nav>
       {width > 0 && n > 1 && (
         <svg
           width={width}
@@ -254,6 +281,8 @@ export default function Chart({ name, timeframe, config, candles, inProgress, le
           Signal d'achat
         </li>
       </ul>
+
+      {detail && <p className="muted">{detail.note}</p>}
 
       <details>
         <summary>Voir les valeurs</summary>
